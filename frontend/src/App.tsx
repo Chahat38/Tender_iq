@@ -3,7 +3,9 @@ import {
   ApiError,
   getFacets,
   isAbortError,
+  listLocations,
   listOpportunities,
+  listProvinces,
   listSources,
   searchOpportunities,
 } from "./api";
@@ -17,6 +19,12 @@ import { EMPTY_FILTERS, filtersAreDefault } from "./components/FilterBar";
 import { NavBar, type PageName } from "./components/NavBar";
 import { NotificationsPage } from "./pages/NotificationsPage";
 import { SourcesPage } from "./pages/SourcesPage";
+import {
+  IT_CATEGORIES,
+  IT_DEPARTMENTS,
+  IT_SECTORS,
+  itOnlyOptions,
+} from "./itFilters";
 
 const PAGE_SIZE = 20;
 
@@ -101,7 +109,6 @@ function hitToRow(hit: SearchHit): TableRow {
 export default function App() {
   const [route, setRoute] = useState<Route>(() => parseHash(window.location.hash));
   const [sources, setSources] = useState<Source[]>([]);
-  const [portalIds, setPortalIds] = useState<number[]>([]);
   const [locations, setLocations] = useState<string[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
   const [provinces, setProvinces] = useState<string[]>([]);
@@ -138,8 +145,8 @@ export default function App() {
     navigate(`#/tender/${id}`);
   }
 
-  // The portal list also credits the sources in the footer, so it loads
-  // once; the filter options themselves follow the facets below.
+  // Sources load once and every registered portal stays selectable in the
+  // merged Source dropdown (including ones with no IT tender right now).
   useEffect(() => {
     const controller = new AbortController();
     listSources(controller.signal)
@@ -153,14 +160,43 @@ export default function App() {
     return () => controller.abort();
   }, []);
 
-  // Every dropdown offers only values that still match the other active
-  // filters, so any combination the user builds has tenders behind it.
+  // Provinces and cities use the complete canonical lists, not the
+  // tender-scoped facets, so the location dropdowns never look half empty.
+  useEffect(() => {
+    const controller = new AbortController();
+    listProvinces(controller.signal)
+      .then(setProvinces)
+      .catch((error: unknown) => {
+        if (controller.signal.aborted || isAbortError(error)) {
+          return;
+        }
+        setProvinces([]);
+      });
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    listLocations(filters.province || undefined, controller.signal)
+      .then(setLocations)
+      .catch((error: unknown) => {
+        if (controller.signal.aborted || isAbortError(error)) {
+          return;
+        }
+        setLocations([]);
+      });
+    return () => controller.abort();
+  }, [filters.province]);
+
+  // Category, department, industry and type still follow the live facets,
+  // narrowed to IT values, so those combinations always have tenders.
   // Each facet ignores its own filter, keeping the current choice valid.
   useEffect(() => {
     const controller = new AbortController();
     getFacets(
       {
-        sourceKinds: filters.sourceKinds,
+        sourceKinds:
+          filters.sourceKinds.length === 0 ? undefined : filters.sourceKinds,
         sourceId: filters.sourceId ?? undefined,
         location: filters.location || undefined,
         category: filters.category || undefined,
@@ -175,13 +211,10 @@ export default function App() {
       controller.signal,
     )
       .then((next) => {
-        setLocations(next.locations);
-        setCategories(next.categories);
-        setProvinces(next.provinces);
-        setSectors(next.sectors);
-        setDepartments(next.departments);
+        setCategories(itOnlyOptions(next.categories, IT_CATEGORIES));
+        setSectors(itOnlyOptions(next.sectors, IT_SECTORS));
+        setDepartments(itOnlyOptions(next.departments, IT_DEPARTMENTS));
         setProcurementTypes(next.procurement_types);
-        setPortalIds(next.source_ids);
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted || isAbortError(error)) {
@@ -224,7 +257,7 @@ export default function App() {
           {
             ...params,
             sourceKinds:
-              filters.sourceKinds.length > 0 ? filters.sourceKinds : undefined,
+              filters.sourceKinds.length === 0 ? undefined : filters.sourceKinds,
             sourceId: filters.sourceId ?? undefined,
             location: filters.location || undefined,
             category: filters.category || undefined,
@@ -286,18 +319,6 @@ export default function App() {
     setSearchQuery("");
     setOffset(0);
   }
-
-  // Only portals with a matching tender stay on offer; the current
-  // selection is always kept so the dropdown never blanks out.
-  const portalOptions = useMemo(() => {
-    if (portalIds.length === 0) {
-      return sources;
-    }
-    const available = new Set(portalIds);
-    return sources.filter(
-      (source) => available.has(source.id) || source.id === filters.sourceId,
-    );
-  }, [sources, portalIds, filters.sourceId]);
 
   // The vocabulary the search box predicts from: every browse facet plus
   // the source names, de-duplicated. Built once per facet load so typing
@@ -411,7 +432,7 @@ export default function App() {
             <div className="mt-4">
               <FilterBar
                 values={filters}
-                sources={portalOptions}
+                sources={sources}
                 locations={locations}
                 categories={categories}
                 provinces={provinces}

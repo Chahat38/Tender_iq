@@ -1,6 +1,13 @@
 /** Component tests for the App shell (the ./api module is fully mocked). */
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import type {
@@ -28,6 +35,8 @@ vi.mock("./api", () => ({
     error instanceof Error && error.name === "AbortError",
   listOpportunities: vi.fn(),
   listSources: vi.fn(),
+  listProvinces: vi.fn(),
+  listLocations: vi.fn(),
   listCoverage: vi.fn(),
   getFacets: vi.fn(),
   getOpportunity: vi.fn(),
@@ -42,6 +51,8 @@ vi.mock("./api", () => ({
 import * as api from "./api";
 const mockedList = vi.mocked(api.listOpportunities);
 const mockedListSources = vi.mocked(api.listSources);
+const mockedListProvinces = vi.mocked(api.listProvinces);
+const mockedListLocations = vi.mocked(api.listLocations);
 const mockedListCoverage = vi.mocked(api.listCoverage);
 const mockedFacets = vi.mocked(api.getFacets);
 const mockedSearch = vi.mocked(api.searchOpportunities);
@@ -181,8 +192,7 @@ const analysis: AiAnalysis = {
 const defaultBrowseParams = {
   limit: 20,
   offset: 0,
-  sourceKinds: undefined,
-  sourceId: undefined,
+  sourceKinds: ["government", "corporate"],
   location: undefined,
   category: undefined,
   province: undefined,
@@ -200,6 +210,8 @@ beforeEach(() => {
   vi.resetAllMocks();
   mockedList.mockResolvedValue(page);
   mockedListSources.mockResolvedValue(sources);
+  mockedListProvinces.mockResolvedValue(["Punjab", "Sindh"]);
+  mockedListLocations.mockResolvedValue(["Karachi", "Lahore"]);
   mockedListCoverage.mockResolvedValue([]);
   mockedFacets.mockResolvedValue({
     provinces: ["Punjab", "Sindh"],
@@ -277,6 +289,10 @@ describe("App browse mode", () => {
         expect.anything(),
       ),
     );
+    expect(mockedListLocations).toHaveBeenCalledWith(
+      "Sindh",
+      expect.anything(),
+    );
     await waitFor(() =>
       expect(mockedList).toHaveBeenLastCalledWith(
         { ...defaultBrowseParams, province: "Sindh" },
@@ -285,13 +301,13 @@ describe("App browse mode", () => {
     );
   });
 
-  it("filters by industry and department in browse mode", async () => {
+  it("keeps industry, category and department IT-only without hiding other tenders", async () => {
     mockedFacets.mockResolvedValue({
       provinces: [],
       locations: [],
-      categories: [],
-      sectors: ["it & telecom"],
-      departments: ["information technology"],
+      categories: ["agriculture goods", "software consultancy"],
+      sectors: ["agriculture & livestock", "it & telecom"],
+      departments: ["agriculture", "information technology", "information & broadcasting"],
       procurement_types: [],
       source_ids: [1],
     });
@@ -299,9 +315,31 @@ describe("App browse mode", () => {
     await screen.findByText(
       "Re-tender for Maintenance Store Items SZHL FY 2026-27",
     );
+    expect(mockedList).toHaveBeenCalledWith(
+      defaultBrowseParams,
+      expect.anything(),
+    );
     expect(
       await screen.findByRole("option", { name: "IT & Telecom" }),
     ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: "Agriculture & Livestock" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: "software consultancy" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: "agriculture goods" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: "Information Technology" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: "Agriculture" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByLabelText<HTMLSelectElement>("Filter by industry").value,
+    ).toBe("");
 
     fireEvent.change(screen.getByLabelText("Filter by industry"), {
       target: { value: "it & telecom" },
@@ -379,13 +417,36 @@ describe("App browse mode", () => {
     );
   });
 
-  it("filters by source family, one or both", async () => {
+  it("filters by source type checkboxes (Government/Private) and specific source", async () => {
+    mockedListSources.mockResolvedValue([
+      ...sources,
+      { ...sources[0], id: 7, name: "PIA Tenders", adapter_type: "PiaAdapter" },
+    ]);
+    mockedFacets.mockResolvedValue({
+      provinces: [],
+      locations: [],
+      categories: [],
+      sectors: [],
+      departments: [],
+      procurement_types: [],
+      source_ids: [1, 7],
+    });
     render(<App />);
     await screen.findByText(
       "Re-tender for Maintenance Store Items SZHL FY 2026-27",
     );
-    fireEvent.click(screen.getByLabelText("Filter by source"));
-    fireEvent.click(screen.getByLabelText("Government"));
+
+    const sourceType = screen.getByLabelText("Filter by source type");
+    const government = within(sourceType).getByRole("checkbox", { name: "Government" });
+    const privateBox = within(sourceType).getByRole("checkbox", { name: "Private" });
+    expect(government).toBeChecked();
+    expect(privateBox).toBeChecked();
+
+    // specific source dropdown still available
+    const sourceSelect = screen.getByLabelText("Filter by source");
+    expect(within(sourceSelect).getByRole("option", { name: "All sources" })).toBeInTheDocument();
+
+    fireEvent.click(privateBox); // Government only
     await waitFor(() =>
       expect(mockedList).toHaveBeenLastCalledWith(
         { ...defaultBrowseParams, sourceKinds: ["government"] },
@@ -393,32 +454,56 @@ describe("App browse mode", () => {
       ),
     );
 
-    fireEvent.click(screen.getByLabelText("Corporate"));
+    // pick a specific source while Government selected
+    fireEvent.change(sourceSelect, { target: { value: "1" } });
     await waitFor(() =>
       expect(mockedList).toHaveBeenLastCalledWith(
-        {
-          ...defaultBrowseParams,
-          sourceKinds: ["government", "corporate"],
-        },
+        { ...defaultBrowseParams, sourceKinds: ["government"], sourceId: 1 },
+        expect.anything(),
+      ),
+    );
+
+    fireEvent.click(government); // none selected => treat as all source types
+    await waitFor(() =>
+      expect(mockedList).toHaveBeenLastCalledWith(
+        { ...defaultBrowseParams, sourceKinds: undefined, sourceId: 1 },
         expect.anything(),
       ),
     );
   });
 
-  it("filters by one portal", async () => {
+  it("shows complete province and city lists and keeps city editable", async () => {
+    mockedListProvinces.mockResolvedValue(["Balochistan", "Punjab", "Sindh"]);
+    mockedListLocations.mockResolvedValue(["Karachi", "Lahore", "Quetta"]);
+    mockedFacets.mockResolvedValue({
+      provinces: ["Sindh"],
+      locations: ["Karachi"],
+      categories: [],
+      sectors: [],
+      departments: [],
+      procurement_types: [],
+      source_ids: [1],
+    });
     render(<App />);
     await screen.findByText(
       "Re-tender for Maintenance Store Items SZHL FY 2026-27",
     );
-    fireEvent.change(screen.getByLabelText("Filter by portal"), {
-      target: { value: "1" },
-    });
-    await waitFor(() =>
-      expect(mockedList).toHaveBeenLastCalledWith(
-        { ...defaultBrowseParams, sourceId: 1 },
-        expect.anything(),
+
+    expect(
+      [...screen.getByLabelText<HTMLSelectElement>("Filter by province").options].map(
+        (option) => option.text,
       ),
-    );
+    ).toEqual(["All provinces", "Balochistan", "Punjab", "Sindh"]);
+
+    fireEvent.focus(screen.getByLabelText("Filter by city"));
+    expect(
+      await screen.findByRole("option", { name: "Quetta" }),
+    ).toBeInTheDocument();
+
+    // manual typing keeps the city value editable
+    const cityInput = screen.getByRole("combobox", { name: "Filter by city" });
+    fireEvent.change(cityInput, { target: { value: "Que" } });
+    expect(cityInput).toHaveValue("Que");
   });
 
   it("pages through results with Next", async () => {
