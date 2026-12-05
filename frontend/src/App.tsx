@@ -348,7 +348,7 @@ export default function App() {
   );
 
   return (
-    <div className="flex min-h-screen flex-col bg-slate-950 text-slate-100">
+    <div className="flex min-h-screen flex-col overflow-x-hidden bg-slate-950 text-slate-100">
       <NavBar page={pageName(route)} onNavigate={navigate} />
       <main className="mx-auto w-full max-w-6xl flex-1 px-6 py-8">
         {route.page === "detail" ? (
