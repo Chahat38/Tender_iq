@@ -1419,8 +1419,9 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         location: str | None = Query(
             None,
             max_length=120,
-            description="Keep hits whose location, title, organization or "
-            "description contains this text (city filter).",
+            description="Keep hits whose stored location contains this text "
+            "(city filter); hits without a stored location match on their "
+            "title, organization or description instead.",
         ),
         category: str | None = Query(
             None,

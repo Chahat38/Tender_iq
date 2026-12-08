@@ -1441,9 +1441,11 @@ class Storage:
         """Build the WHERE clause shared by list_opportunities and
         count_opportunities so both always filter identically.
 
-        ``location``/``organization`` use ``LIKE`` (ASCII
-        case-insensitive) around the given substring; they are bounded
-        to keep the pattern honest. ``category``/``province`` are
+        ``location`` matches the stored location column with ``LIKE``
+        (ASCII case-insensitive) around the given substring, falling back
+        to title/organization/description only for rows without a stored
+        location. ``organization`` uses the same ``LIKE`` substring match
+        on its own column; both are bounded to keep the pattern honest. ``category``/``province`` are
         facet-style exact matches after ``lower()`` (their facet values
         come from :meth:`list_distinct_categories` /
         :meth:`list_distinct_provinces`, which are already lowercased).
@@ -1490,15 +1492,17 @@ class Storage:
             where.append("deadline IS NOT NULL AND substr(deadline, 1, 10) <= ?")
             params.append(deadline_to)
         if location:
-            # Scraped locations are free text and several portals leave the
-            # column empty (federal/national sources). Matching the stated
-            # text as well keeps the city filter useful: a tender that
-            # names "Karachi" in its title or organization is a Karachi
-            # tender even when the source has no dedicated location field.
+            # The city filter reads the scraped location column, so picking
+            # Lahore can never surface a tender that merely mentions Lahore
+            # in its text while its location says Islamabad. Several portals
+            # leave the column empty (federal/national sources), and those
+            # rows keep matching on the stated text: otherwise their city
+            # could never be filtered at all.
             pattern = f"%{location}%"
             where.append(
-                "(location LIKE ? OR organization LIKE ? OR title LIKE ? "
-                "OR description LIKE ?)"
+                "(location LIKE ? OR ((location IS NULL OR trim(location) = '')"
+                " AND (organization LIKE ? OR title LIKE ? "
+                "OR description LIKE ?)))"
             )
             params.extend([pattern, pattern, pattern, pattern])
         if category:

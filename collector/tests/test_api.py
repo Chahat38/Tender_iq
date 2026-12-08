@@ -590,6 +590,37 @@ class TestSearch:
         unfiltered = harness.client.get("/search", params={"q": "laptops"}).json()
         assert unfiltered["total"] == 2
 
+    def test_search_city_filter_does_not_leak_other_cities(self, harness) -> None:
+        harness.add(
+            title="Supply of laptops for the Lahore office",
+            description="Laptop lot.",
+            location="Lahore",
+            external_id="L1",
+            source_url="https://example.gov.pk/tenders/l1",
+        )
+        harness.add(
+            title="Supply of laptops for the head office, Lahore liaison desk",
+            description="Laptop lot.",
+            location="Islamabad",
+            external_id="I1",
+            source_url="https://example.gov.pk/tenders/i1",
+        )
+        harness.add(
+            title="Supply of laptops for the Lahore camp office",
+            description="Laptop lot.",
+            location=None,
+            external_id="N1",
+            source_url="https://example.gov.pk/tenders/n1",
+        )
+        body = harness.client.get(
+            "/search", params={"q": "laptops", "location": "Lahore"}
+        ).json()
+        # The Islamabad tender only mentions Lahore in its text, so the city
+        # filter must skip it; the row without a stored location still
+        # matches through its text.
+        assert body["total"] == 2
+        assert {hit["external_id"] for hit in body["results"]} == {"L1", "N1"}
+
     def test_search_filters_by_source_and_category_together(self, harness) -> None:
         harness.add(
             source_name="PPRA EPMS",

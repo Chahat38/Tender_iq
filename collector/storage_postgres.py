@@ -1187,12 +1187,13 @@ class PostgresStorage:
             else:
                 where.append("FALSE")
         if location:
-            # Mirror storage.py: scraped locations are free text and some
-            # sources leave the column empty, so match the stated text too.
+            # Mirror storage.py: the city filter reads the stored location
+            # column; only rows without one fall back to the stated text.
             pattern = f"%{location}%"
             where.append(
-                "(o.location ILIKE %s OR o.organization ILIKE %s "
-                "OR o.title ILIKE %s OR o.description ILIKE %s)"
+                "(o.location ILIKE %s OR ((o.location IS NULL "
+                "OR btrim(o.location) = '') AND (o.organization ILIKE %s "
+                "OR o.title ILIKE %s OR o.description ILIKE %s)))"
             )
             params.extend([pattern, pattern, pattern, pattern])
         if category:

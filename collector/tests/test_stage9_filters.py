@@ -119,28 +119,46 @@ class TestStorageFilters:
         assert [row["external_id"] for row in rows] == ["101"]
         assert storage.count_opportunities(department="Works & Services") == 1
 
-    def test_location_matches_title_organization_and_description(
+    def test_location_filter_reads_only_the_stored_location(
         self, storage, source_id, three_rows
     ) -> None:
-        # The stored location is Lahore for every row, so these matches can
-        # only come from the broadened location filter.
-        assert [
-            row["external_id"]
-            for row in storage.list_opportunities(location="information technology")
-        ] == ["101"]
-        assert [
-            row["external_id"]
-            for row in storage.list_opportunities(location="highway")
-        ] == ["103"]
-        assert [
-            row["external_id"]
-            for row in storage.list_opportunities(location="drainage")
-        ] == ["103"]
+        # Every row is stored in Lahore, so a city filter must not leak rows
+        # that merely mention the typed text in their title or description.
         assert {
             row["external_id"]
-            for row in storage.list_opportunities(location="laptops")
+            for row in storage.list_opportunities(location="Lahore")
         } == {"101", "102", "103"}
+        assert storage.list_opportunities(location="information technology") == []
+        assert storage.list_opportunities(location="highway") == []
+        assert storage.list_opportunities(location="laptops") == []
         assert storage.list_opportunities(location="no-such-token") == []
+
+    def test_location_filter_falls_back_to_text_without_a_stored_location(
+        self, storage, source_id
+    ) -> None:
+        # Portals without a location column still match on their text, so
+        # their tenders stay reachable through the city filter.
+        storage.upsert_opportunity(
+            _opp(
+                external_id="201",
+                location="",
+                title="Supply of laptops for the Lahore office",
+            ),
+            source_id,
+        )
+        storage.upsert_opportunity(
+            _opp(
+                external_id="202",
+                location="Islamabad",
+                title="Maintenance of the Lahore office",
+            ),
+            source_id,
+        )
+        assert [
+            row["external_id"]
+            for row in storage.list_opportunities(location="Lahore")
+        ] == ["201"]
+        assert storage.count_opportunities(location="Lahore") == 1
 
     def test_organization_substring_case_insensitive(
         self, storage, source_id, three_rows
