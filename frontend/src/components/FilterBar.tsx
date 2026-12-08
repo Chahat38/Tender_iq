@@ -1,11 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import type { SourceKind } from "../api";
-import {
-  IT_CATEGORIES,
-  IT_DEPARTMENTS,
-  IT_SECTORS,
-  itOnlyOptions,
-} from "../itFilters";
+import { IT_CATEGORIES, IT_SECTORS, itOnlyOptions } from "../itFilters";
 import { SearchableSelect } from "./SearchableSelect";
 
 /**
@@ -568,10 +563,7 @@ export function FilterBar(props: FilterBarProps) {
             className={FIELD_CLASS}
           >
             <option value="">All departments</option>
-            {withSelected(
-              itOnlyOptions(departments, IT_DEPARTMENTS),
-              values.department,
-            ).map((department) => (
+            {withSelected(departments, values.department).map((department) => (
               <option key={department} value={department}>
                 {facetLabel(department)}
               </option>

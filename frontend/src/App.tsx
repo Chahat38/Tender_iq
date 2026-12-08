@@ -20,12 +20,7 @@ import { EMPTY_FILTERS, filtersAreDefault } from "./components/FilterBar";
 import { NavBar, type PageName } from "./components/NavBar";
 import { NotificationsPage } from "./pages/NotificationsPage";
 import { SourcesPage } from "./pages/SourcesPage";
-import {
-  IT_CATEGORIES,
-  IT_DEPARTMENTS,
-  IT_SECTORS,
-  itOnlyOptions,
-} from "./itFilters";
+import { IT_CATEGORIES, IT_SECTORS, itOnlyOptions } from "./itFilters";
 
 const PAGE_SIZE = 20;
 
@@ -216,7 +211,9 @@ export default function App() {
       .then((next) => {
         setCategories(itOnlyOptions(next.categories, IT_CATEGORIES));
         setSectors(itOnlyOptions(next.sectors, IT_SECTORS));
-        setDepartments(itOnlyOptions(next.departments, IT_DEPARTMENTS));
+        // Departments are not an IT-only vocabulary: the dropdown offers
+        // exactly the departments the current tenders carry.
+        setDepartments(next.departments);
         setProcurementTypes(next.procurement_types);
       })
       .catch((error: unknown) => {

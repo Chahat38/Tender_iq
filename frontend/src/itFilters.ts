@@ -1,9 +1,11 @@
 /**
  * IT-focused browse vocabulary.
  *
- * The app is an IT tender board: Industry/Category/Department offer
- * IT-related choices. Allowed options are always shown (so the user can
- * pick them) and any matching live facet values are included.
+ * The app is an IT tender board: Industry and Category offer IT-related
+ * choices. Allowed options are always shown (so the user can pick them)
+ * and any matching live facet values are included. Departments are not
+ * part of this vocabulary: their dropdown lists the departments the
+ * collected tenders actually carry.
  */
 
 export const IT_SECTOR = "it & telecom";
@@ -32,16 +34,6 @@ export const IT_CATEGORIES: readonly string[] = [
   "data center",
   "cloud services",
   "cyber security",
-];
-
-export const IT_DEPARTMENTS: readonly string[] = [
-  "information & broadcasting",
-  "information technology",
-  "science & technology",
-  "planning & development",
-  "communication",
-  "defence production",
-  "interior",
 ];
 
 /** IT-related options: allowed list plus any matching live facet values. */

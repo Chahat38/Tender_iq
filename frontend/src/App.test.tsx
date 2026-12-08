@@ -303,7 +303,7 @@ describe("App browse mode", () => {
     );
   });
 
-  it("keeps industry, category and department IT-only without hiding other tenders", async () => {
+  it("keeps industry and category IT-only and lists every tender department", async () => {
     mockedFacets.mockResolvedValue({
       provinces: [],
       locations: [],
@@ -336,8 +336,13 @@ describe("App browse mode", () => {
     expect(
       screen.queryByRole("option", { name: "Information Technology" }),
     ).toBeInTheDocument();
+    // Departments come from the tenders themselves: a department outside
+    // the old IT list is offered, one with no tenders is not.
     expect(
-      screen.queryByRole("option", { name: "Agriculture" }),
+      screen.getByRole("option", { name: "Agriculture" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: "Defence Production" }),
     ).not.toBeInTheDocument();
     expect(
       screen.getByLabelText<HTMLSelectElement>("Filter by industry").value,
