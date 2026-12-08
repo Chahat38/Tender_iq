@@ -644,9 +644,37 @@ describe("App search mode", () => {
     ).toBeInTheDocument();
     expect(mockedSearch).toHaveBeenCalledWith(
       "medical",
-      { limit: 20, offset: 0 },
+      expect.objectContaining({ limit: 20, offset: 0 }),
       expect.anything(),
     );
+  });
+
+  it("keeps the active filters applied to the keyword search", async () => {
+    render(<App />);
+    await screen.findByText(
+      "Re-tender for Maintenance Store Items SZHL FY 2026-27",
+    );
+    fireEvent.change(screen.getByLabelText("Filter by province"), {
+      target: { value: "Sindh" },
+    });
+    await waitFor(() =>
+      expect(mockedList).toHaveBeenLastCalledWith(
+        { ...defaultBrowseParams, province: "Sindh" },
+        expect.anything(),
+      ),
+    );
+    fireEvent.change(screen.getByLabelText("Search tenders"), {
+      target: { value: "medical" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    await waitFor(() =>
+      expect(mockedSearch).toHaveBeenLastCalledWith(
+        "medical",
+        expect.objectContaining({ province: "Sindh", limit: 20, offset: 0 }),
+        expect.anything(),
+      ),
+    );
+    expect(screen.getByLabelText("Filter by province")).toBeEnabled();
   });
 
   it("clears a search and returns to the browse list", async () => {

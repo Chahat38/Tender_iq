@@ -563,6 +563,67 @@ class TestSearch:
         assert response.status_code == 200
         assert response.json()["total"] == 0
 
+    def test_search_applies_the_browse_filters_to_the_keyword(self, harness) -> None:
+        harness.add(
+            title="Supply of laptops for the IT wing",
+            description="Laptops and docking stations.",
+            province="Punjab",
+            location="Lahore",
+            external_id="P1",
+            source_url="https://example.gov.pk/tenders/p1",
+        )
+        harness.add(
+            title="Supply of laptops for the head office",
+            description="Laptops and docking stations.",
+            province="Sindh",
+            location="Karachi",
+            external_id="S1",
+            source_url="https://example.gov.pk/tenders/s1",
+        )
+        punjab = harness.client.get(
+            "/search", params={"q": "laptops", "province": "Punjab"}
+        ).json()
+        assert punjab["total"] == 1
+        assert [hit["external_id"] for hit in punjab["results"]] == ["P1"]
+        # The same keyword without the filter still sees both rows: the
+        # filter narrowed the search instead of being ignored.
+        unfiltered = harness.client.get("/search", params={"q": "laptops"}).json()
+        assert unfiltered["total"] == 2
+
+    def test_search_filters_by_source_and_category_together(self, harness) -> None:
+        harness.add(
+            source_name="PPRA EPMS",
+            title="Supply of ventilators for hospital A",
+            external_id="A1",
+            source_url="https://example.gov.pk/tenders/a1",
+        )
+        harness.add(
+            source_name="PIA Tenders",
+            title="Supply of ventilators for hospital B",
+            external_id="A2",
+            source_url="https://example.gov.pk/tenders/a2",
+        )
+        sources = {
+            row["name"]: row["id"]
+            for row in harness.client.get("/sources").json()
+        }
+        filtered = harness.client.get(
+            "/search",
+            params={
+                "q": "ventilators",
+                "source_id": sources["PIA Tenders"],
+                "category": "health",
+            },
+        ).json()
+        assert filtered["total"] == 1
+        assert filtered["results"][0]["source_id"] == sources["PIA Tenders"]
+        mismatch = harness.client.get(
+            "/search",
+            params={"q": "ventilators", "category": "agriculture goods"},
+        ).json()
+        assert mismatch["total"] == 0
+        assert mismatch["results"] == []
+
     def test_search_validates_parameters(self, harness) -> None:
         missing = harness.client.get("/search")
         too_long = harness.client.get("/search", params={"q": "x" * 257})

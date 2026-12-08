@@ -1404,8 +1404,67 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             "rows collapse to their primary listing). Set true to include "
             "every duplicate row.",
         ),
+        source_id: list[int] | None = Query(
+            None,
+            description="Only tenders from these sources (repeat the "
+            "parameter to pick several); combined with the keyword and "
+            "every other filter.",
+        ),
+        source_kind: list[Literal["government", "corporate"]] | None = Query(
+            None,
+            description="Only tenders from government portals "
+            "('government') or state-owned enterprises ('corporate'); "
+            "repeat the parameter to include both.",
+        ),
+        location: str | None = Query(
+            None,
+            max_length=120,
+            description="Keep hits whose location, title, organization or "
+            "description contains this text (city filter).",
+        ),
+        category: str | None = Query(
+            None,
+            max_length=120,
+            description="Keep hits whose stored category equals this value "
+            "case-insensitively.",
+        ),
+        organization: str | None = Query(
+            None,
+            max_length=160,
+            description="Keep hits whose organization contains this text.",
+        ),
+        province: str | None = Query(
+            None,
+            max_length=60,
+            description="Keep hits whose stored province equals this value "
+            "case-insensitively.",
+        ),
+        sector: str | None = Query(
+            None, max_length=80, description="Exact stored sector."
+        ),
+        department: str | None = Query(
+            None, max_length=80, description="Exact stored department."
+        ),
+        procurement_type: str | None = Query(
+            None, max_length=80, description="Exact stored procurement type."
+        ),
+        deadline_from: str | None = Query(
+            None,
+            pattern=r"^\d{4}-\d{2}-\d{2}$",
+            description="Only deadlines on or after this date (YYYY-MM-DD).",
+        ),
+        deadline_to: str | None = Query(
+            None,
+            pattern=r"^\d{4}-\d{2}-\d{2}$",
+            description="Only deadlines on or before this date (YYYY-MM-DD).",
+        ),
     ) -> SearchPage:
         """Full-text search (FTS5 bm25-ranked; lower rank = better).
+
+        Every browse filter is accepted too, so a keyword search narrows
+        inside the active province / city / category / sector /
+        department / source / deadline selection instead of ignoring it;
+        the ranked hits and the ``total`` both honour the same filters.
 
         Postgres-backed deployments (``DATABASE_URL``) have no FTS5;
         the route falls back to :meth:`PostgresStorage.search` with the
@@ -1438,15 +1497,40 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         index = _get_index()
         try:
             with data_lock:
+                # Resolve the source-family filter and build the browse
+                # WHERE clause inside the lock: both read the sources/
+                # opportunities tables on the shared SQLite connection.
+                filter_clause, filter_params = storage.opportunity_filter_clause(
+                    source_id=None,
+                    source_ids=_requested_source_ids(source_id, source_kind),
+                    deadline_before=None,
+                    deadline_after=NULL_DEADLINE_FILTER,
+                    location=location,
+                    category=category,
+                    organization=organization,
+                    province=province,
+                    sector=sector,
+                    department=department,
+                    deadline_from=deadline_from,
+                    deadline_to=deadline_to,
+                    procurement_type=procurement_type,
+                    primary_only=False,
+                )
                 results = index.search(
                     q,
                     limit=limit,
                     offset=offset,
                     primary_only=primary_only,
                     exclude_expired=exclude_expired,
+                    filter_clause=filter_clause or None,
+                    filter_params=filter_params,
                 )
                 total = index.count(
-                    q, primary_only=primary_only, exclude_expired=exclude_expired
+                    q,
+                    primary_only=primary_only,
+                    exclude_expired=exclude_expired,
+                    filter_clause=filter_clause or None,
+                    filter_params=filter_params,
                 )
         except ValueError as exc:
             # search() raises ValueError only for negative paging args,

@@ -142,27 +142,27 @@ export interface ListParams {
   deadlineTo?: string;
 }
 
-/** Newest-first page of opportunities. */
-export function listOpportunities(
-  params: ListParams = {},
-  signal?: AbortSignal,
-): Promise<OpportunityPage> {
+/**
+ * Query string for the browse filters, shared by the list and the
+ * keyword search so both narrow by exactly the same selection.
+ */
+function filtersQuery(params: ListParams): string {
   const query = queryString({
-      limit: params.limit,
-      offset: params.offset,
-      location: params.location,
-      category: params.category,
-      province: params.province,
-      sector: params.sector,
-      department: params.department,
-      procurement_type: params.procurementType,
-      sort: params.sort,
-      include_duplicates: params.includeDuplicates,
-      deadline_before: params.deadlineBefore,
-      deadline_after: params.deadlineAfter,
-      deadline_from: params.deadlineFrom,
-      deadline_to: params.deadlineTo,
-    });
+    limit: params.limit,
+    offset: params.offset,
+    location: params.location,
+    category: params.category,
+    province: params.province,
+    sector: params.sector,
+    department: params.department,
+    procurement_type: params.procurementType,
+    sort: params.sort,
+    include_duplicates: params.includeDuplicates,
+    deadline_before: params.deadlineBefore,
+    deadline_after: params.deadlineAfter,
+    deadline_from: params.deadlineFrom,
+    deadline_to: params.deadlineTo,
+  });
   // Repeated params: source_id=1&source_id=2 and
   // source_kind=government&source_kind=corporate.
   const sourceIds = (params.sourceIds ?? [])
@@ -174,8 +174,16 @@ export function listOpportunities(
   const search = [query.replace(/^\?/, ""), sourceIds, kinds]
     .filter(Boolean)
     .join("&");
+  return search ? `?${search}` : "";
+}
+
+/** Newest-first page of opportunities. */
+export function listOpportunities(
+  params: ListParams = {},
+  signal?: AbortSignal,
+): Promise<OpportunityPage> {
   return requestJson<OpportunityPage>(
-    `/opportunities${search ? `?${search}` : ""}`,
+    `/opportunities${filtersQuery(params)}`,
     signal,
   );
 }
@@ -196,22 +204,23 @@ export function getDuplicates(
   return requestJson<DuplicateLink[]>(`/opportunities/${id}/duplicates`, signal);
 }
 
-/** FTS5 full-text search (bm25-ranked; lower rank = better). */
+/**
+ * FTS5 full-text search (bm25-ranked; lower rank = better).
+ *
+ * The active browse filters travel with the keyword, so search results
+ * stay inside the chosen province / city / category / source / deadline
+ * selection instead of ignoring it.
+ */
 export function searchOpportunities(
   query: string,
-  params: Pick<
-    ListParams,
-    "limit" | "offset" | "includeDuplicates"
-  > = {},
+  params: ListParams = {},
   signal?: AbortSignal,
 ): Promise<SearchPage> {
+  const keyword = queryString({ q: query }).replace(/^\?/, "");
+  const filters = filtersQuery(params).replace(/^\?/, "");
+  const search = [keyword, filters].filter(Boolean).join("&");
   return requestJson<SearchPage>(
-    `/search${queryString({
-      q: query,
-      limit: params.limit,
-      offset: params.offset,
-      include_duplicates: params.includeDuplicates,
-    })}`,
+    `/search${search ? `?${search}` : ""}`,
     signal,
   );
 }

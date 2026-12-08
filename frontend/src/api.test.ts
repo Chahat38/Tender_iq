@@ -137,6 +137,23 @@ describe("searchOpportunities", () => {
     );
   });
 
+  it("sends the active browse filters with the keyword", async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse({ query: "solar", total: 0, limit: 20, offset: 0, results: [] }),
+    );
+    await searchOpportunities("solar", {
+      province: "Punjab",
+      sourceIds: [1, 2],
+      sourceKinds: ["government"],
+      deadlineFrom: "2026-12-01",
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/search?q=solar&province=Punjab&deadline_from=2026-12-01" +
+        "&source_id=1&source_id=2&source_kind=government",
+      expect.anything(),
+    );
+  });
+
   it("escapes query metacharacters so they cannot inject extra params", async () => {
     fetchMock.mockResolvedValue(
       jsonResponse({ query: "a", total: 0, limit: 1, offset: 0, results: [] }),

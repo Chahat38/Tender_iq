@@ -28,6 +28,7 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -126,7 +127,12 @@ def _expired_filter_sql(column: str) -> str:
     )
 
 
-def _scoped(sql: str, primary_only: bool, exclude_expired: datetime | None = None) -> str:
+def _scoped(
+    sql: str,
+    primary_only: bool,
+    exclude_expired: datetime | None = None,
+    filter_clause: str | None = None,
+) -> str:
     """Insert extra WHERE clauses into a search SQL statement.
 
     ``is_primary`` only exists on ``opportunities`` (the joined content
@@ -134,6 +140,12 @@ def _scoped(sql: str, primary_only: bool, exclude_expired: datetime | None = Non
     has no such column. ``exclude_expired`` adds the live-deadline
     clause against ``o.deadline`` and contributes one parameter (the
     cutoff instant) before the LIMIT/OFFSET tail.
+
+    ``filter_clause`` is the browse-filter WHERE fragment built by
+    ``Storage._opportunity_filter_clause``; it is applied through a
+    subquery on the content table so its bare column names cannot
+    collide with the identically named ``search_fts`` columns. Its
+    parameters follow the ``exclude_expired`` one in the parameter list.
 
     The template SQLs place the MATCH condition on their own line
     (prefix ``         WHERE search_fts MATCH ?\n``), so the clause is
@@ -144,6 +156,13 @@ def _scoped(sql: str, primary_only: bool, exclude_expired: datetime | None = Non
         extra.append("is_primary = 1")
     if exclude_expired is not None:
         extra.append(_expired_filter_sql("o.deadline"))
+    if filter_clause:
+        # The storage builder returns " WHERE <predicate>"; inside the
+        # subquery the keyword is already supplied here.
+        inner = filter_clause.strip()
+        if inner.upper().startswith("WHERE "):
+            inner = inner[len("WHERE ") :]
+        extra.append(f"o.id IN (SELECT id FROM opportunities WHERE {inner})")
     if not extra:
         return sql
     return sql.replace(
@@ -281,6 +300,8 @@ class SearchIndex:
     def count(
         self, user_query: str, *, primary_only: bool = True,
         exclude_expired: datetime | None = None,
+        filter_clause: str | None = None,
+        filter_params: Sequence[object] = (),
     ) -> int:
         """Return how many stored opportunities match ``user_query``.
 
@@ -290,6 +311,9 @@ class SearchIndex:
         nothing and return 0. The API uses this for ``total`` counts.
         ``primary_only`` (default) counts non-duplicate rows only.
         ``exclude_expired`` drops rows whose deadline already passed.
+        ``filter_clause``/``filter_params`` narrow the count with the
+        active browse filters, so it always agrees with
+        :meth:`search`.
         """
         fts_query = _fts_query_from(user_query)
         if fts_query is None:
@@ -297,8 +321,10 @@ class SearchIndex:
         params: list[object] = [fts_query]
         if exclude_expired is not None:
             params.append(exclude_expired.isoformat())
+        params.extend(filter_params)
         row = self.conn.execute(
-            _scoped(_COUNT_SQL, primary_only, exclude_expired), params
+            _scoped(_COUNT_SQL, primary_only, exclude_expired, filter_clause),
+            params,
         ).fetchone()
         return int(row["n"])
 
@@ -309,6 +335,8 @@ class SearchIndex:
     def search(
         self, user_query: str, limit: int = 20, offset: int = 0, *,
         primary_only: bool = True, exclude_expired: datetime | None = None,
+        filter_clause: str | None = None,
+        filter_params: Sequence[object] = (),
     ) -> list[SearchResult]:
         """Search stored opportunities; best matches first.
 
@@ -318,7 +346,10 @@ class SearchIndex:
         [0, 200]; ``offset`` pages through results. Negative
         ``limit``/``offset`` raise ``ValueError``. ``primary_only``
         (default) returns non-duplicate rows only. ``exclude_expired``
-        drops rows whose deadline already passed.
+        drops rows whose deadline already passed. ``filter_clause`` and
+        ``filter_params`` apply the browse filters (province, city,
+        category, sources, deadline window, ...) to the ranked hits, so
+        keyword search runs inside the active selection.
         """
         fts_query = _fts_query_from(user_query)
         if fts_query is None:
@@ -333,9 +364,11 @@ class SearchIndex:
         params: list[object] = [fts_query]
         if exclude_expired is not None:
             params.append(exclude_expired.isoformat())
+        params.extend(filter_params)
         params.extend((limit, offset))
         rows = self.conn.execute(
-            _scoped(_ROW_SQL, primary_only, exclude_expired), params
+            _scoped(_ROW_SQL, primary_only, exclude_expired, filter_clause),
+            params,
         ).fetchall()
         return [self._row_to_result(row) for row in rows]
 

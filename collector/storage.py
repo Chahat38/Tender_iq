@@ -1410,6 +1410,17 @@ class Storage:
         return [dict(row) for row in rows]
 
     @staticmethod
+    def opportunity_filter_clause(**kwargs: Any) -> tuple[str, list[Any]]:
+        """Public alias of :meth:`_opportunity_filter_clause`.
+
+        The full-text search layer reuses the browse filters verbatim, so
+        a keyword search narrows inside the same province / city /
+        category / source / deadline selection as the list and the two
+        produce the same totals.
+        """
+        return Storage._opportunity_filter_clause(**kwargs)
+
+    @staticmethod
     def _opportunity_filter_clause(
         source_id: int | None,
         deadline_before: datetime | None,

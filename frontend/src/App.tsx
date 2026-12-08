@@ -9,6 +9,7 @@ import {
   listSources,
   searchOpportunities,
 } from "./api";
+import type { ListParams } from "./api";
 import type { Opportunity, SearchHit, Source } from "./types";
 import { OpportunityDetail } from "./components/OpportunityDetail";
 import { OpportunityTable, type TableRow } from "./components/OpportunityTable";
@@ -103,8 +104,9 @@ function hitToRow(hit: SearchHit): TableRow {
  * Multi-page read-only UI over the TenderScout API. Hash routes keep the
  * tenders list, its filters and pagination alive while the user peeks at a
  * detail page, the notification feeds or the sources list and then comes
- * back. A non-empty search query switches the list to FTS5 results
- * (filters pause; the /search endpoint has no filter parameters yet).
+ * back. A non-empty search query switches the list to FTS5 results; the
+ * active filters travel with the keyword, so search narrows inside the
+ * current province / city / category / source / deadline selection.
  */
 export default function App() {
   const [route, setRoute] = useState<Route>(() => parseHash(window.location.hash));
@@ -247,31 +249,33 @@ export default function App() {
     setLoading(true);
     setError(null);
     const params = { limit: PAGE_SIZE, offset };
+    // The same filter selection is sent to /search, so a keyword narrows
+    // inside the chosen filters instead of pausing them.
+    const filterParams: ListParams = {
+      sourceKinds:
+        filters.sourceKinds.length === 0 ? undefined : filters.sourceKinds,
+      sourceIds: filters.sourceIds.length > 0 ? filters.sourceIds : undefined,
+      location: filters.location || undefined,
+      category: filters.category || undefined,
+      province: filters.province || undefined,
+      sector: filters.sector || undefined,
+      department: filters.department || undefined,
+      procurementType: filters.procurementType || undefined,
+      includeDuplicates: filters.includeDuplicates || undefined,
+      deadlineFrom: filters.deadlineFrom || undefined,
+      deadlineTo: filters.deadlineTo || undefined,
+    };
     const load = searchQuery
-      ? searchOpportunities(searchQuery, params, controller.signal).then(
-          (page) => {
-            setRows(page.results.map(hitToRow));
-            setTotal(page.total);
-          },
-        )
+      ? searchOpportunities(
+          searchQuery,
+          { ...params, ...filterParams },
+          controller.signal,
+        ).then((page) => {
+          setRows(page.results.map(hitToRow));
+          setTotal(page.total);
+        })
       : listOpportunities(
-          {
-            ...params,
-            sourceKinds:
-              filters.sourceKinds.length === 0 ? undefined : filters.sourceKinds,
-            sourceIds:
-              filters.sourceIds.length > 0 ? filters.sourceIds : undefined,
-            location: filters.location || undefined,
-            category: filters.category || undefined,
-            province: filters.province || undefined,
-            sector: filters.sector || undefined,
-            department: filters.department || undefined,
-            procurementType: filters.procurementType || undefined,
-            sort: filters.sort,
-            includeDuplicates: filters.includeDuplicates || undefined,
-            deadlineFrom: filters.deadlineFrom || undefined,
-            deadlineTo: filters.deadlineTo || undefined,
-          },
+          { ...params, ...filterParams, sort: filters.sort },
           controller.signal,
         ).then((page) => {
           setRows(page.opportunities.map(toRow));
@@ -406,16 +410,14 @@ export default function App() {
                     </span>
                     verified sources
                   </span>
-                  {!searchQuery ? (
-                    <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-900/80 px-3 py-1.5 text-xs text-slate-300">
-                      <span className="font-mono font-semibold text-sky-300">
-                        {total.toLocaleString("en-US")}
-                      </span>
-                      {filtersAreDefault(filters)
-                        ? "live tenders"
-                        : "matching tenders"}
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-900/80 px-3 py-1.5 text-xs text-slate-300">
+                    <span className="font-mono font-semibold text-sky-300">
+                      {total.toLocaleString("en-US")}
                     </span>
-                  ) : null}
+                    {searchQuery || !filtersAreDefault(filters)
+                      ? "matching tenders"
+                      : "live tenders"}
+                  </span>
                 </div>
               </div>
             </section>
@@ -441,7 +443,7 @@ export default function App() {
                 sectors={sectors}
                 departments={departments}
                 procurementTypes={procurementTypes}
-                disabled={searchQuery !== ""}
+                disabled={false}
                 onChange={handleFiltersChange}
               />
             </div>
@@ -452,7 +454,7 @@ export default function App() {
                 <span className="font-medium text-slate-200">
                   “{searchQuery}”
                 </span>{" "}
-                · filters are paused in search mode
+                · within your filters
               </p>
             ) : null}
             {!filters.includeDuplicates && !error ? (
