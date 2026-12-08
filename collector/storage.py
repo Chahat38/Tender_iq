@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from models import NormalizedOpportunity
+from search import match_query
 from storage_common import (
     NULL_DEADLINE_FILTER,
     TRACKED_FIELDS as _TRACKED_FIELDS,
@@ -1435,6 +1436,7 @@ class Storage:
         procurement_type: str | None = None,
         sector: str | None = None,
         department: str | None = None,
+        keyword: str | None = None,
         exclude_expired: datetime | None = None,
         source_ids: list[int] | None = None,
     ) -> tuple[str, list[Any]]:
@@ -1573,6 +1575,21 @@ class Storage:
                 "lower(department) = lower(?)"
             )
             params.append(department)
+        if keyword:
+            # Keyword scope for the dropdown options: the same strict FTS5
+            # translation the search route uses, so every option a
+            # filter offers appears in that keyword's search results.
+            # Punctuation-only text has no word tokens and matches
+            # nothing, exactly like /search.
+            match = match_query(keyword)
+            if match is None:
+                where.append("0 = 1")
+            else:
+                where.append(
+                    "id IN (SELECT rowid FROM search_fts "
+                    "WHERE search_fts MATCH ?)"
+                )
+                params.append(match)
         clause = f" WHERE {' AND '.join(where)}" if where else ""
         return clause, params
 
@@ -1725,6 +1742,7 @@ class Storage:
         sector: str | None = None,
         department: str | None = None,
         procurement_type: str | None = None,
+        keyword: str | None = None,
         deadline_from: str | None = None,
         deadline_to: str | None = None,
         primary_only: bool = True,
@@ -1736,7 +1754,9 @@ class Storage:
         dropdown keeps the user's current choice while every other
         dropdown only offers values that can combine with it. This keeps
         multi-filter browsing honest: any option the UI shows leads to at
-        least one tender. Values are lowercased (like the other facet
+        least one tender. ``keyword`` narrows every facet to the rows the
+        same text matches in :meth:`SearchIndex.search`, so a search's
+        dropdowns never offer a value its results do not contain. Values are lowercased (like the other facet
         helpers) except procurement types, which keep their stored label
         and are ordered most common first.
         """
@@ -1749,6 +1769,7 @@ class Storage:
             "sector": sector,
             "department": department,
             "procurement_type": procurement_type,
+            "keyword": keyword,
             "deadline_before": None,
             "deadline_after": NULL_DEADLINE_FILTER,
             "deadline_from": deadline_from,

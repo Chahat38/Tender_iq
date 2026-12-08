@@ -231,6 +231,17 @@ def _fts_query_from(user_query: str) -> str | None:
     return " ".join(parts)
 
 
+def match_query(user_query: str) -> str | None:
+    """Strict FTS5 match expression for free user text.
+
+    Public form of :func:`_fts_query_from`: the facet queries reuse the
+    search translation, so a filter dropdown lists exactly the values
+    present in that keyword's search results. Returns None when the text
+    has no word tokens (nothing can match).
+    """
+    return _fts_query_from(user_query)
+
+
 class SearchIndex:
     """FTS5 index over the ``opportunities`` table of a Storage.
 

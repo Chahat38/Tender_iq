@@ -112,6 +112,10 @@ export default function App() {
   const [sectors, setSectors] = useState<string[]>([]);
   const [departments, setDepartments] = useState<string[]>([]);
   const [procurementTypes, setProcurementTypes] = useState<string[]>([]);
+  /** Portals with tenders for the active keyword; unset while browsing. */
+  const [sourceFacetIds, setSourceFacetIds] = useState<number[] | undefined>(
+    undefined,
+  );
   const [filters, setFilters] = useState<FilterValues>(EMPTY_FILTERS);
   const [searchInput, setSearchInput] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
@@ -157,9 +161,14 @@ export default function App() {
     return () => controller.abort();
   }, []);
 
-  // Provinces and cities use the complete canonical lists, not the
-  // tender-scoped facets, so the location dropdowns never look half empty.
+  // While browsing, provinces and cities use the complete canonical
+  // lists, not the tender-scoped facets, so the location dropdowns never
+  // look half empty. A keyword search replaces both with the facets of
+  // its own matches (see the facet effect below).
   useEffect(() => {
+    if (searchQuery) {
+      return;
+    }
     const controller = new AbortController();
     listProvinces(controller.signal)
       .then(setProvinces)
@@ -170,9 +179,12 @@ export default function App() {
         setProvinces([]);
       });
     return () => controller.abort();
-  }, []);
+  }, [searchQuery]);
 
   useEffect(() => {
+    if (searchQuery) {
+      return;
+    }
     const controller = new AbortController();
     listLocations(filters.province || undefined, controller.signal)
       .then(setLocations)
@@ -183,15 +195,18 @@ export default function App() {
         setLocations([]);
       });
     return () => controller.abort();
-  }, [filters.province]);
+  }, [filters.province, searchQuery]);
 
-  // Category, department, industry and type still follow the live facets,
-  // narrowed to IT values, so those combinations always have tenders.
-  // Each facet ignores its own filter, keeping the current choice valid.
+  // Every dropdown follows the live facets, so each option leads to at
+  // least one tender; each facet ignores its own filter, keeping the
+  // current choice valid. A keyword search narrows them all to its own
+  // matches (and drops the browse-only IT vocabulary), so no option is
+  // offered that the search results do not contain.
   useEffect(() => {
     const controller = new AbortController();
     getFacets(
       {
+        q: searchQuery || undefined,
         sourceKinds:
           filters.sourceKinds.length === 0 ? undefined : filters.sourceKinds,
         sourceIds:
@@ -209,12 +224,24 @@ export default function App() {
       controller.signal,
     )
       .then((next) => {
-        setCategories(itOnlyOptions(next.categories, IT_CATEGORIES));
-        setSectors(itOnlyOptions(next.sectors, IT_SECTORS));
-        // Departments are not an IT-only vocabulary: the dropdown offers
-        // exactly the departments the current tenders carry.
+        const keywordScope = searchQuery.trim() !== "";
+        // Browsing keeps the IT vocabulary merged in; a keyword search
+        // lists only what the matching tenders actually carry.
+        setCategories(
+          keywordScope
+            ? next.categories
+            : itOnlyOptions(next.categories, IT_CATEGORIES),
+        );
+        setSectors(
+          keywordScope ? next.sectors : itOnlyOptions(next.sectors, IT_SECTORS),
+        );
         setDepartments(next.departments);
         setProcurementTypes(next.procurement_types);
+        setSourceFacetIds(keywordScope ? next.source_ids : undefined);
+        if (keywordScope) {
+          setProvinces(next.provinces);
+          setLocations(next.locations);
+        }
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted || isAbortError(error)) {
@@ -225,6 +252,7 @@ export default function App() {
       });
     return () => controller.abort();
   }, [
+    searchQuery,
     filters.sourceKinds,
     filters.sourceIds,
     filters.location,
@@ -440,6 +468,7 @@ export default function App() {
                 sectors={sectors}
                 departments={departments}
                 procurementTypes={procurementTypes}
+                visibleSourceIds={sourceFacetIds}
                 disabled={false}
                 onChange={handleFiltersChange}
               />

@@ -1173,6 +1173,14 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
 
     @app.get("/facets", response_model=FacetsOut, tags=["opportunities"])
     def facets(
+        q: str | None = Query(
+            None,
+            min_length=1,
+            max_length=256,
+            description="Only offer options present in the tenders this "
+            "keyword matches (same strict query as GET /search), so a "
+            "dropdown never lists a value the search results lack.",
+        ),
         source_id: list[int] | None = Query(
             None,
             description="Restrict the facet options to these sources "
@@ -1198,10 +1206,15 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
 
         Each list leaves its own filter out (so the current choice stays
         selectable) and applies every other filter ``GET /opportunities``
-        would apply, including the live-only default. The UI feeds these
-        lists to its dropdowns, so every combination a user can build
-        returns at least one tender.
+        would apply, including the live-only default. ``q`` narrows every
+        list to the keyword's matches, using the same translation as
+        ``GET /search``. The UI feeds these lists to its dropdowns, so
+        every combination a user can build returns at least one tender.
         """
+        if q and not isinstance(_get_storage(), PostgresStorage):
+            # The keyword scope reads the FTS index, which is created on
+            # first use; make sure it exists before the facet queries run.
+            _get_index()
         exclude_expired = (
             datetime.now(timezone.utc)
             if deadline_from is None and deadline_to is None
@@ -1216,13 +1229,15 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 category=category,
                 province=province,
                 sector=sector,
-                department=department,
+                                department=department,
                 procurement_type=procurement_type,
+                keyword=q,
                 deadline_from=deadline_from,
                 deadline_to=deadline_to,
                 primary_only=not include_duplicates,
                 exclude_expired=exclude_expired,
             )
+            
         # Province and city facets are stored as free text; answer the
         # canonical spellings the filter accepts back, without duplicates.
         provinces: list[str] = []

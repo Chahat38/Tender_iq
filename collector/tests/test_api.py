@@ -994,6 +994,55 @@ class TestFacets:
         assert body["provinces"] == ["Punjab", "Sindh"]
         assert body["source_ids"] == [harness.storage.list_sources()[0]["id"]]
 
+    def test_facets_narrow_to_the_keyword(self, harness) -> None:
+        harness.add(
+            external_id="k1",
+            title="Supply of laptop computers for district offices",
+            description="Laptops, docking stations and monitors.",
+            province="Punjab",
+            location="Lahore",
+            category="IT Equipment",
+            sector="IT & Telecom",
+            department="Information Technology",
+            procurement_type="goods",
+        )
+        harness.add(
+            external_id="k2",
+            title="Construction of boundary wall",
+            description="Brick boundary wall with a steel gate.",
+            province="Sindh",
+            location="Karachi",
+            category="Works",
+            sector="Construction",
+            department="Works & Services",
+            procurement_type="works",
+        )
+        body = harness.client.get("/facets", params={"q": "laptop"}).json()
+        # Every dropdown keeps only what the keyword's tenders carry.
+        assert body["categories"] == ["it equipment"]
+        assert body["sectors"] == ["it & telecom"]
+        assert body["departments"] == ["information technology"]
+        assert body["procurement_types"] == ["goods"]
+        assert body["provinces"] == ["Punjab"]
+        assert body["locations"] == ["Lahore"]
+        assert body["source_ids"] == [harness.storage.list_sources()[0]["id"]]
+
+        # The dropdowns agree with the search's own totals: the keyword
+        # still applies on top of an active filter, and a keyword with no
+        # hits offers nothing at all.
+        combined = harness.client.get(
+            "/facets", params={"q": "laptop", "province": "Sindh"}
+        ).json()
+        assert combined["departments"] == []
+        assert combined["provinces"] == ["Punjab"]
+        empty = harness.client.get("/facets", params={"q": "helicopter"}).json()
+        assert empty["departments"] == []
+        assert empty["provinces"] == []
+        assert empty["source_ids"] == []
+        assert harness.client.get("/search", params={"q": "helicopter"}).json()[
+            "total"
+        ] == 0
+
     def test_no_matching_rows_answer_empty_lists(self, harness) -> None:
         harness.add(external_id="f3", province="Punjab", category="Health")
         body = harness.client.get(

@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import type { SourceKind } from "../api";
-import { IT_CATEGORIES, IT_SECTORS, itOnlyOptions } from "../itFilters";
 import { SearchableSelect } from "./SearchableSelect";
 
 /**
@@ -114,6 +113,8 @@ interface FilterBarProps {
   sectors: string[];
   departments: string[];
   procurementTypes: string[];
+  /** Sources with tenders for the active keyword; omitted shows them all. */
+  visibleSourceIds?: number[];
   disabled: boolean;
   onChange: (values: FilterValues) => void;
 }
@@ -239,11 +240,13 @@ function sourceKindOf(source: {
  */
 function SourcesFilter({
   sources,
+  visibleSourceIds,
   values,
   disabled,
   onChange,
 }: {
   sources: FilterBarProps["sources"];
+  visibleSourceIds?: number[];
   values: FilterValues;
   disabled: boolean;
   onChange: (values: FilterValues) => void;
@@ -269,10 +272,16 @@ function SourcesFilter({
   }, [open]);
 
   const needle = query.trim().toLowerCase();
+  // With a keyword search, only portals that have a matching tender are
+  // offered; an already-picked portal stays listed so it can be cleared.
+  const keywordScope = visibleSourceIds ? new Set(visibleSourceIds) : null;
   const visible = sources.filter(
     (source) =>
       values.sourceKinds.includes(sourceKindOf(source)) &&
-      source.name.toLowerCase().includes(needle),
+      source.name.toLowerCase().includes(needle) &&
+      (keywordScope === null ||
+        keywordScope.has(source.id) ||
+        values.sourceIds.includes(source.id)),
   );
 
   function setSourceIds(sourceIds: number[]) {
@@ -471,6 +480,7 @@ export function FilterBar(props: FilterBarProps) {
           <FieldLabel>Sources</FieldLabel>
           <SourcesFilter
             sources={sources}
+            visibleSourceIds={props.visibleSourceIds}
             values={values}
             disabled={disabled}
             onChange={props.onChange}
@@ -520,10 +530,7 @@ export function FilterBar(props: FilterBarProps) {
             className={FIELD_CLASS}
           >
             <option value="">All industries</option>
-            {withSelected(
-              itOnlyOptions(sectors, IT_SECTORS),
-              values.sector,
-            ).map((sector) => (
+            {withSelected(sectors, values.sector).map((sector) => (
               <option key={sector} value={sector}>
                 {facetLabel(sector)}
               </option>
@@ -542,10 +549,7 @@ export function FilterBar(props: FilterBarProps) {
             className={FIELD_CLASS}
           >
             <option value="">All categories</option>
-            {withSelected(
-              itOnlyOptions(categories, IT_CATEGORIES),
-              values.category,
-            ).map((category) => (
+            {withSelected(categories, values.category).map((category) => (
               <option key={category} value={category}>
                 {category}
               </option>

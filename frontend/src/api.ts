@@ -128,6 +128,8 @@ export interface ListParams {
   department?: string;
   /** Exact stored procurement type, case-insensitive (facet value). */
   procurementType?: string;
+  /** Keyword whose tenders a facet call should be scoped to. */
+  q?: string;
   /** newest = insertion order; closing = soonest deadline first. */
   sort?: "newest" | "closing";
   /** Show every duplicate listing instead of one row per notice. */
@@ -294,7 +296,8 @@ export function listProcurementTypes(signal?: AbortSignal): Promise<string[]> {
  * Filter options that still have matches under the other active filters.
  * Each list leaves its own filter out, so the current choice stays
  * selectable while every other dropdown only offers values that can
- * combine with it.
+ * combine with it. With ``q`` set, every list is scoped to the keyword's
+ * matches, so a dropdown never offers a value the search results lack.
  */
 export interface Facets {
   provinces: string[];
@@ -318,6 +321,7 @@ export function getFacets(
     sector: params.sector,
     department: params.department,
     procurement_type: params.procurementType,
+    q: params.q,
     deadline_from: params.deadlineFrom,
     deadline_to: params.deadlineTo,
     include_duplicates: params.includeDuplicates,

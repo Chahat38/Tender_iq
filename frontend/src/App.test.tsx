@@ -682,6 +682,66 @@ describe("App search mode", () => {
     expect(screen.getByLabelText("Filter by province")).toBeEnabled();
   });
 
+  it("narrows every filter option to the keyword's matching tenders", async () => {
+    mockedFacets.mockImplementation(async (params = {}) =>
+      params.q
+        ? {
+            provinces: ["Punjab"],
+            locations: ["Lahore"],
+            categories: ["it equipment"],
+            sectors: ["it & telecom"],
+            departments: ["information technology"],
+            procurement_types: ["goods"],
+            source_ids: [1],
+          }
+        : {
+            provinces: ["Punjab", "Sindh"],
+            locations: ["Karachi", "Lahore"],
+            categories: [],
+            sectors: [],
+            departments: [],
+            procurement_types: ["goods", "works", "services"],
+            source_ids: [1],
+          },
+    );
+    render(<App />);
+    await screen.findByText(
+      "Re-tender for Maintenance Store Items SZHL FY 2026-27",
+    );
+    expect(screen.getByRole("option", { name: "Sindh" })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Search tenders"), {
+      target: { value: "laptop" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    await waitFor(() =>
+      expect(mockedFacets).toHaveBeenLastCalledWith(
+        expect.objectContaining({ q: "laptop" }),
+        expect.anything(),
+      ),
+    );
+    // Only the values the keyword's tenders carry stay offered.
+    expect(screen.getByRole("option", { name: "Punjab" })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: "Sindh" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: "Information Technology" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: "Works & Services" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "goods" })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: "works" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: "Construction" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: "IT & Telecom" }),
+    ).toBeInTheDocument();
+  });
+
   it("clears a search and returns to the browse list", async () => {
     render(<App />);
     await screen.findByText(
