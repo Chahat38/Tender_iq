@@ -5,7 +5,7 @@ import { SearchableSelect } from "./SearchableSelect";
 /**
  * All browse-mode filters in one bar: one Sources panel (search,
  * Government / Private checkboxes and a multi-select source list),
- * province, city, industry, category, department and procurement type
+ * city, industry, category, department and procurement type
  * (each listing the values the tenders carry, with an "All …" default)
  * plus a deadline date range, an order switch (newest / closing soon) and
  * a toggle that reveals mirrored duplicate listings.
@@ -26,7 +26,6 @@ export interface FilterValues {
   sourceIds: number[];
   location: string;
   category: string;
-  province: string;
   sector: string;
   department: string;
   procurementType: string;
@@ -46,7 +45,6 @@ export const EMPTY_FILTERS: FilterValues = {
   sourceIds: [],
   location: "",
   category: "",
-  province: "",
   sector: "",
   department: "",
   procurementType: "",
@@ -71,7 +69,6 @@ export function filtersAreDefault(filters: FilterValues): boolean {
     filters.sourceIds.length === 0 &&
     filters.location === "" &&
     filters.category === "" &&
-    filters.province === "" &&
     filters.sector === "" &&
     filters.department === "" &&
     filters.procurementType === "" &&
@@ -88,7 +85,6 @@ function activeFilterCount(filters: FilterValues): number {
   if (filters.sourceIds.length > 0) count += 1;
   if (filters.location) count += 1;
   if (filters.category) count += 1;
-  if (filters.province) count += 1;
   if (filters.sector) count += 1;
   if (filters.department) count += 1;
   if (filters.procurementType) count += 1;
@@ -109,7 +105,6 @@ interface FilterBarProps {
   }[];
   locations: string[];
   categories: string[];
-  provinces: string[];
   sectors: string[];
   departments: string[];
   procurementTypes: string[];
@@ -431,7 +426,6 @@ export function FilterBar(props: FilterBarProps) {
     sources,
     locations,
     categories,
-    provinces,
     sectors,
     departments,
     procurementTypes,
@@ -485,25 +479,6 @@ export function FilterBar(props: FilterBarProps) {
             disabled={disabled}
             onChange={props.onChange}
           />
-        </div>
-
-        <div>
-          <FieldLabel>Province</FieldLabel>
-          <select
-            value={values.province}
-            onChange={change("province", props, (e) => e.target.value)}
-            disabled={disabled}
-            aria-label="Filter by province"
-            title="Province filter applies to browse mode only"
-            className={FIELD_CLASS}
-          >
-            <option value="">All provinces</option>
-            {withSelected(provinces, values.province).map((province) => (
-              <option key={province} value={province}>
-                {facetLabel(province)}
-              </option>
-            ))}
-          </select>
         </div>
 
         <div>

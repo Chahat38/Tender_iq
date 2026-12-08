@@ -120,8 +120,6 @@ export interface ListParams {
   location?: string;
   /** Exact stored category, case-insensitive (facet value). */
   category?: string;
-  /** Exact stored province, case-insensitive (facet value). */
-  province?: string;
   /** Exact stored sector, case-insensitive (facet value). */
   sector?: string;
   /** Exact stored department, case-insensitive (facet value). */
@@ -154,7 +152,6 @@ function filtersQuery(params: ListParams): string {
     offset: params.offset,
     location: params.location,
     category: params.category,
-    province: params.province,
     sector: params.sector,
     department: params.department,
     procurement_type: params.procurementType,
@@ -210,7 +207,7 @@ export function getDuplicates(
  * FTS5 full-text search (bm25-ranked; lower rank = better).
  *
  * The active browse filters travel with the keyword, so search results
- * stay inside the chosen province / city / category / source / deadline
+ * stay inside the chosen city / category / source / deadline
  * selection instead of ignoring it.
  */
 export function searchOpportunities(
@@ -254,27 +251,13 @@ export function listCoverage(signal?: AbortSignal): Promise<SourceCoverage[]> {
  * Pakistani city list, so every city is selectable even before a source
  * has supplied a location string.
  */
-export function listLocations(
-  province?: string,
-  signal?: AbortSignal,
-): Promise<string[]> {
-  return requestJson<string[]>(
-    `/locations${queryString({ include_all: true, province })}`,
-    signal,
-  );
+export function listLocations(signal?: AbortSignal): Promise<string[]> {
+  return requestJson<string[]>("/locations?include_all=true", signal);
 }
 
 /** Distinct stored categories (category filter facet). */
 export function listCategories(signal?: AbortSignal): Promise<string[]> {
   return requestJson<string[]>("/categories", signal);
-}
-
-/**
- * Province filter facet: the seven Pakistani provinces (canonical
- * spelling) plus any stored values, always complete.
- */
-export function listProvinces(signal?: AbortSignal): Promise<string[]> {
-  return requestJson<string[]>("/provinces?include_all=true", signal);
 }
 
 /** Distinct stored sectors (sector filter facet). */
@@ -317,7 +300,6 @@ export function getFacets(
   const query = queryString({
     location: params.location,
     category: params.category,
-    province: params.province,
     sector: params.sector,
     department: params.department,
     procurement_type: params.procurementType,

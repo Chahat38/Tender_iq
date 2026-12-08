@@ -35,7 +35,6 @@ vi.mock("./api", () => ({
     error instanceof Error && error.name === "AbortError",
   listOpportunities: vi.fn(),
   listSources: vi.fn(),
-  listProvinces: vi.fn(),
   listLocations: vi.fn(),
   listCoverage: vi.fn(),
   getFacets: vi.fn(),
@@ -51,7 +50,6 @@ vi.mock("./api", () => ({
 import * as api from "./api";
 const mockedList = vi.mocked(api.listOpportunities);
 const mockedListSources = vi.mocked(api.listSources);
-const mockedListProvinces = vi.mocked(api.listProvinces);
 const mockedListLocations = vi.mocked(api.listLocations);
 const mockedListCoverage = vi.mocked(api.listCoverage);
 const mockedFacets = vi.mocked(api.getFacets);
@@ -197,7 +195,6 @@ const defaultBrowseParams = {
   sourceIds: undefined,
   location: undefined,
   category: undefined,
-  province: undefined,
   sector: undefined,
   department: undefined,
   procurementType: undefined,
@@ -212,7 +209,6 @@ beforeEach(() => {
   vi.resetAllMocks();
   mockedList.mockResolvedValue(page);
   mockedListSources.mockResolvedValue(sources);
-  mockedListProvinces.mockResolvedValue(["Punjab", "Sindh"]);
   mockedListLocations.mockResolvedValue(["Karachi", "Lahore"]);
   mockedListCoverage.mockResolvedValue([]);
   mockedFacets.mockResolvedValue({
@@ -272,32 +268,6 @@ describe("App browse mode", () => {
     await waitFor(() =>
       expect(mockedList).toHaveBeenLastCalledWith(
         { ...defaultBrowseParams, location: "Karachi" },
-        expect.anything(),
-      ),
-    );
-  });
-
-  it("narrows the facet options when the province changes", async () => {
-    render(<App />);
-    await screen.findByText(
-      "Re-tender for Maintenance Store Items SZHL FY 2026-27",
-    );
-    fireEvent.change(screen.getByLabelText("Filter by province"), {
-      target: { value: "Sindh" },
-    });
-    await waitFor(() =>
-      expect(mockedFacets).toHaveBeenLastCalledWith(
-        expect.objectContaining({ province: "Sindh" }),
-        expect.anything(),
-      ),
-    );
-    expect(mockedListLocations).toHaveBeenCalledWith(
-      "Sindh",
-      expect.anything(),
-    );
-    await waitFor(() =>
-      expect(mockedList).toHaveBeenLastCalledWith(
-        { ...defaultBrowseParams, province: "Sindh" },
         expect.anything(),
       ),
     );
@@ -589,8 +559,7 @@ describe("App browse mode", () => {
     );
   });
 
-  it("shows complete province and city lists and keeps city editable", async () => {
-    mockedListProvinces.mockResolvedValue(["Balochistan", "Punjab", "Sindh"]);
+  it("lists every city and keeps the city field editable", async () => {
     mockedListLocations.mockResolvedValue(["Karachi", "Lahore", "Quetta"]);
     mockedFacets.mockResolvedValue({
       provinces: ["Sindh"],
@@ -606,11 +575,10 @@ describe("App browse mode", () => {
       "Re-tender for Maintenance Store Items SZHL FY 2026-27",
     );
 
+    // The province filter is gone; the city filter stays.
     expect(
-      [...screen.getByLabelText<HTMLSelectElement>("Filter by province").options].map(
-        (option) => option.text,
-      ),
-    ).toEqual(["All provinces", "Balochistan", "Punjab", "Sindh"]);
+      screen.queryByLabelText("Filter by province"),
+    ).not.toBeInTheDocument();
 
     fireEvent.focus(screen.getByLabelText("Filter by city"));
     expect(
@@ -665,12 +633,13 @@ describe("App search mode", () => {
     await screen.findByText(
       "Re-tender for Maintenance Store Items SZHL FY 2026-27",
     );
-    fireEvent.change(screen.getByLabelText("Filter by province"), {
-      target: { value: "Sindh" },
-    });
+    const city = screen.getByLabelText("Filter by city");
+    fireEvent.focus(city);
+    fireEvent.change(city, { target: { value: "kar" } });
+    fireEvent.click(await screen.findByRole("option", { name: "Karachi" }));
     await waitFor(() =>
       expect(mockedList).toHaveBeenLastCalledWith(
-        { ...defaultBrowseParams, province: "Sindh" },
+        { ...defaultBrowseParams, location: "Karachi" },
         expect.anything(),
       ),
     );
@@ -681,11 +650,11 @@ describe("App search mode", () => {
     await waitFor(() =>
       expect(mockedSearch).toHaveBeenLastCalledWith(
         "medical",
-        expect.objectContaining({ province: "Sindh", limit: 20, offset: 0 }),
+        expect.objectContaining({ location: "Karachi", limit: 20, offset: 0 }),
         expect.anything(),
       ),
     );
-    expect(screen.getByLabelText("Filter by province")).toBeEnabled();
+    expect(screen.getByLabelText("Filter by city")).toBeEnabled();
   });
 
   it("narrows every filter option to the keyword's matching tenders", async () => {
@@ -714,7 +683,6 @@ describe("App search mode", () => {
     await screen.findByText(
       "Re-tender for Maintenance Store Items SZHL FY 2026-27",
     );
-    expect(screen.getByRole("option", { name: "Sindh" })).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Search tenders"), {
       target: { value: "laptop" },
     });
@@ -726,10 +694,6 @@ describe("App search mode", () => {
       ),
     );
     // Only the values the keyword's tenders carry stay offered.
-    expect(screen.getByRole("option", { name: "Punjab" })).toBeInTheDocument();
-    expect(
-      screen.queryByRole("option", { name: "Sindh" }),
-    ).not.toBeInTheDocument();
     expect(
       screen.getByRole("option", { name: "Information Technology" }),
     ).toBeInTheDocument();

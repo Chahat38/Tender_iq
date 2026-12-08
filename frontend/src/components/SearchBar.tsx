@@ -6,7 +6,7 @@ interface SearchBarProps {
   /** True while a search is active (shows the Clear button). */
   active: boolean;
   /**
-   * Facet labels (industries, categories, departments, provinces, cities,
+   * Facet labels (industries, categories, departments, cities,
    * sources) offered back to the user as they type. Computed in App so the
    * bar stays a dumb input; the prediction itself lives in
    * {@link predictSuggestions}.

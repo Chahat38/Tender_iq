@@ -5,7 +5,6 @@ import {
   isAbortError,
   listLocations,
   listOpportunities,
-  listProvinces,
   listSources,
   searchOpportunities,
 } from "./api";
@@ -100,14 +99,13 @@ function hitToRow(hit: SearchHit): TableRow {
  * detail page, the notification feeds or the sources list and then comes
  * back. A non-empty search query switches the list to FTS5 results; the
  * active filters travel with the keyword, so search narrows inside the
- * current province / city / category / source / deadline selection.
+ * current city / category / source / deadline selection.
  */
 export default function App() {
   const [route, setRoute] = useState<Route>(() => parseHash(window.location.hash));
   const [sources, setSources] = useState<Source[]>([]);
   const [locations, setLocations] = useState<string[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
-  const [provinces, setProvinces] = useState<string[]>([]);
   const [sectors, setSectors] = useState<string[]>([]);
   const [departments, setDepartments] = useState<string[]>([]);
   const [procurementTypes, setProcurementTypes] = useState<string[]>([]);
@@ -160,32 +158,16 @@ export default function App() {
     return () => controller.abort();
   }, []);
 
-  // While browsing, provinces and cities use the complete canonical
-  // lists, not the tender-scoped facets, so the location dropdowns never
-  // look half empty. A keyword search replaces both with the facets of
-  // its own matches (see the facet effect below).
+  // While browsing, cities use the complete canonical list, not the
+  // tender-scoped facets, so the city dropdown never looks half empty. A
+  // keyword search replaces it with the facets of its own matches (see the
+  // facet effect below).
   useEffect(() => {
     if (searchQuery) {
       return;
     }
     const controller = new AbortController();
-    listProvinces(controller.signal)
-      .then(setProvinces)
-      .catch((error: unknown) => {
-        if (controller.signal.aborted || isAbortError(error)) {
-          return;
-        }
-        setProvinces([]);
-      });
-    return () => controller.abort();
-  }, [searchQuery]);
-
-  useEffect(() => {
-    if (searchQuery) {
-      return;
-    }
-    const controller = new AbortController();
-    listLocations(filters.province || undefined, controller.signal)
+    listLocations(controller.signal)
       .then(setLocations)
       .catch((error: unknown) => {
         if (controller.signal.aborted || isAbortError(error)) {
@@ -194,7 +176,7 @@ export default function App() {
         setLocations([]);
       });
     return () => controller.abort();
-  }, [filters.province, searchQuery]);
+  }, [searchQuery]);
 
   // Every dropdown follows the live facets, so each option leads to at
   // least one tender; each facet ignores its own filter, keeping the
@@ -212,7 +194,6 @@ export default function App() {
           filters.sourceIds.length > 0 ? filters.sourceIds : undefined,
         location: filters.location || undefined,
         category: filters.category || undefined,
-        province: filters.province || undefined,
         sector: filters.sector || undefined,
         department: filters.department || undefined,
         procurementType: filters.procurementType || undefined,
@@ -230,7 +211,6 @@ export default function App() {
         setProcurementTypes(next.procurement_types);
         setSourceFacetIds(keywordScope ? next.source_ids : undefined);
         if (keywordScope) {
-          setProvinces(next.provinces);
           setLocations(next.locations);
         }
       })
@@ -248,7 +228,6 @@ export default function App() {
     filters.sourceIds,
     filters.location,
     filters.category,
-    filters.province,
     filters.sector,
     filters.department,
     filters.procurementType,
@@ -273,7 +252,6 @@ export default function App() {
       sourceIds: filters.sourceIds.length > 0 ? filters.sourceIds : undefined,
       location: filters.location || undefined,
       category: filters.category || undefined,
-      province: filters.province || undefined,
       sector: filters.sector || undefined,
       department: filters.department || undefined,
       procurementType: filters.procurementType || undefined,
@@ -323,10 +301,7 @@ export default function App() {
   }, [route.page, searchQuery, offset, filters]);
 
   function handleFiltersChange(next: FilterValues) {
-    // Changing the province clears the city: it may not exist there.
-    setFilters(
-      next.province !== filters.province ? { ...next, location: "" } : next,
-    );
+    setFilters(next);
     setOffset(0);
   }
 
@@ -352,7 +327,6 @@ export default function App() {
           ...sectors,
           ...categories,
           ...departments,
-          ...provinces,
           ...locations,
           ...procurementTypes,
           ...sources.map((source) => source.name),
@@ -362,7 +336,6 @@ export default function App() {
       sectors,
       categories,
       departments,
-      provinces,
       locations,
       procurementTypes,
       sources,
@@ -455,7 +428,6 @@ export default function App() {
                 sources={sources}
                 locations={locations}
                 categories={categories}
-                provinces={provinces}
                 sectors={sectors}
                 departments={departments}
                 procurementTypes={procurementTypes}

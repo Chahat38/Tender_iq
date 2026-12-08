@@ -93,16 +93,7 @@ describe("listOpportunities", () => {
 });
 
 describe("listLocations", () => {
-  it("scopes the city facet to one province", async () => {
-    fetchMock.mockResolvedValue(jsonResponse(["Karachi"]));
-    await listLocations("Sindh");
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/locations?include_all=true&province=Sindh",
-      expect.anything(),
-    );
-  });
-
-  it("asks for every city when no province is selected", async () => {
+  it("asks for the complete city list", async () => {
     fetchMock.mockResolvedValue(jsonResponse(["Karachi"]));
     await listLocations();
     expect(fetchMock).toHaveBeenCalledWith(
@@ -142,13 +133,13 @@ describe("searchOpportunities", () => {
       jsonResponse({ query: "solar", total: 0, limit: 20, offset: 0, results: [] }),
     );
     await searchOpportunities("solar", {
-      province: "Punjab",
+      category: "civil works",
       sourceIds: [1, 2],
       sourceKinds: ["government"],
       deadlineFrom: "2026-12-01",
     });
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/search?q=solar&province=Punjab&deadline_from=2026-12-01" +
+      "/api/search?q=solar&category=civil+works&deadline_from=2026-12-01" +
         "&source_id=1&source_id=2&source_kind=government",
       expect.anything(),
     );
@@ -213,13 +204,13 @@ describe("getFacets", () => {
       }),
     );
     await getFacets({
-      province: "Sindh",
+      category: "civil works",
       sector: "it & telecom",
       sourceIds: [1],
       sourceKinds: ["government"],
     });
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/facets?province=Sindh&sector=it+%26+telecom&source_id=1&source_kind=government",
+      "/api/facets?category=civil+works&sector=it+%26+telecom&source_id=1&source_kind=government",
       expect.anything(),
     );
   });
