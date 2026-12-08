@@ -624,6 +624,43 @@ class TestConcurrency:
             totals = list(pool.map(fetch, range(8)))
         assert totals == [3] * 8
 
+    def test_facets_and_kind_filters_survive_concurrent_reads(self, harness) -> None:
+        """The kind->source-id lookup must run under the shared lock.
+
+        Resolving a source kind reads the sources table on the shared
+        SQLite connection; doing that outside ``data_lock`` raised an
+        intermittent ``IndexError`` (HTTP 500) when a /facets request
+        overlapped an /opportunities request.
+        """
+        import concurrent.futures
+
+        harness.add()
+
+        def fetch(index: int) -> int:
+            if index % 2:
+                response = harness.client.get(
+                    "/facets",
+                    params=[
+                        ("source_kind", "government"),
+                        ("source_kind", "corporate"),
+                    ],
+                )
+            else:
+                response = harness.client.get(
+                    "/opportunities",
+                    params=[
+                        ("source_kind", "government"),
+                        ("source_kind", "corporate"),
+                        ("limit", 2),
+                    ],
+                )
+            assert response.status_code == 200, response.text
+            return response.status_code
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            statuses = list(pool.map(fetch, range(32)))
+        assert statuses == [200] * 32
+
 
 class TestReadOnly:
     #: The /ai/* endpoints take JSON bodies (POST) but are stateless

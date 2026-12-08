@@ -725,6 +725,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         offset: int,
         source_id: int | None,
         source_ids: list[int] | None = None,
+        source_kinds: list[str] | None = None,
         location: str | None,
         deadline_before: datetime | None,
         deadline_after: Any,
@@ -740,9 +741,16 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         include_duplicates: bool = False,
         exclude_expired: datetime | None = None,
     ) -> OpportunityPage:
-        """Shared read path for GET /opportunities and the POST filter."""
+        """Shared read path for GET /opportunities and the POST filter.
+
+        The source-family filter resolves to source ids inside the lock:
+        that lookup reads the sources table on the same shared SQLite
+        connection, so doing it outside the lock races with other
+        requests (an intermittent ``IndexError`` from sqlite3).
+        """
         with data_lock:
             storage = _get_storage()
+            source_ids = _requested_source_ids(source_ids, source_kinds)
             rows = storage.list_opportunities(
                 limit=limit,
                 offset=offset,
@@ -1039,7 +1047,8 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             procurement_type=procurement_type,
             sort=sort,
             include_duplicates=include_duplicates,
-            source_ids=_requested_source_ids(source_id, source_kind),
+            source_ids=source_id,
+            source_kinds=source_kind,
             exclude_expired=(
                 datetime.now(timezone.utc)
                 if (deadline_after is None
@@ -1193,13 +1202,13 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         lists to its dropdowns, so every combination a user can build
         returns at least one tender.
         """
-        source_ids = _requested_source_ids(source_id, source_kind)
         exclude_expired = (
             datetime.now(timezone.utc)
             if deadline_from is None and deadline_to is None
             else None
         )
         with data_lock:
+            source_ids = _requested_source_ids(source_id, source_kind)
             raw = _get_storage().list_facets(
                 source_id=None,
                 source_ids=source_ids,
@@ -1270,7 +1279,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             procurement_type=body.procurement_type,
             sort=body.sort,
             include_duplicates=body.include_duplicates,
-            source_ids=_source_ids_for_kinds(body.source_kind),
+            source_kinds=body.source_kind,
         )
 
     @app.get(
