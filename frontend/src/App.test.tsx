@@ -303,7 +303,7 @@ describe("App browse mode", () => {
     );
   });
 
-  it("keeps industry and category IT-only and lists every tender department", async () => {
+  it("offers the industries, categories and departments the tenders carry", async () => {
     mockedFacets.mockResolvedValue({
       provinces: [],
       locations: [],
@@ -325,22 +325,28 @@ describe("App browse mode", () => {
       await screen.findByRole("option", { name: "IT & Telecom" }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole("option", { name: "Agriculture & Livestock" }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("option", { name: "software consultancy" }),
+      screen.getByRole("option", { name: "Agriculture & Livestock" }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole("option", { name: "agriculture goods" }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("option", { name: "Information Technology" }),
+      screen.getByRole("option", { name: "software consultancy" }),
     ).toBeInTheDocument();
-    // Departments come from the tenders themselves: a department outside
-    // the old IT list is offered, one with no tenders is not.
+    expect(
+      screen.getByRole("option", { name: "agriculture goods" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: "Information Technology" }),
+    ).toBeInTheDocument();
     expect(
       screen.getByRole("option", { name: "Agriculture" }),
     ).toBeInTheDocument();
+    // Values no tender carries are not offered, even IT ones from the old
+    // fixed vocabulary.
+    expect(
+      screen.queryByRole("option", { name: "Cyber Security" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: "Networking" }),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("option", { name: "Defence Production" }),
     ).not.toBeInTheDocument();

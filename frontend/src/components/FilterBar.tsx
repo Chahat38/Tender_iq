@@ -5,8 +5,8 @@ import { SearchableSelect } from "./SearchableSelect";
 /**
  * All browse-mode filters in one bar: one Sources panel (search,
  * Government / Private checkboxes and a multi-select source list),
- * province, city, industry (IT-only choices,
- * "All industries" by default), category, department and procurement type
+ * province, city, industry, category, department and procurement type
+ * (each listing the values the tenders carry, with an "All …" default)
  * plus a deadline date range, an order switch (newest / closing soon) and
  * a toggle that reveals mirrored duplicate listings.
  * Values the user picks are opaque strings sent straight to the API;

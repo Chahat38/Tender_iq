@@ -20,7 +20,6 @@ import { EMPTY_FILTERS, filtersAreDefault } from "./components/FilterBar";
 import { NavBar, type PageName } from "./components/NavBar";
 import { NotificationsPage } from "./pages/NotificationsPage";
 import { SourcesPage } from "./pages/SourcesPage";
-import { IT_CATEGORIES, IT_SECTORS, itOnlyOptions } from "./itFilters";
 
 const PAGE_SIZE = 20;
 
@@ -199,9 +198,9 @@ export default function App() {
 
   // Every dropdown follows the live facets, so each option leads to at
   // least one tender; each facet ignores its own filter, keeping the
-  // current choice valid. A keyword search narrows them all to its own
-  // matches (and drops the browse-only IT vocabulary), so no option is
-  // offered that the search results do not contain.
+  // current choice valid. Industry, category and department list only the
+  // values the tenders carry, and a keyword search narrows them all to
+  // its own matches, so no option is offered that the results lack.
   useEffect(() => {
     const controller = new AbortController();
     getFacets(
@@ -225,16 +224,8 @@ export default function App() {
     )
       .then((next) => {
         const keywordScope = searchQuery.trim() !== "";
-        // Browsing keeps the IT vocabulary merged in; a keyword search
-        // lists only what the matching tenders actually carry.
-        setCategories(
-          keywordScope
-            ? next.categories
-            : itOnlyOptions(next.categories, IT_CATEGORIES),
-        );
-        setSectors(
-          keywordScope ? next.sectors : itOnlyOptions(next.sectors, IT_SECTORS),
-        );
+        setCategories(next.categories);
+        setSectors(next.sectors);
         setDepartments(next.departments);
         setProcurementTypes(next.procurement_types);
         setSourceFacetIds(keywordScope ? next.source_ids : undefined);
