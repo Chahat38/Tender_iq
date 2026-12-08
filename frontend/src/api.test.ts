@@ -40,9 +40,13 @@ describe("listOpportunities", () => {
     fetchMock.mockResolvedValue(
       jsonResponse({ total: 0, limit: 20, offset: 40, opportunities: [] }),
     );
-    const page = await listOpportunities({ limit: 20, offset: 40, sourceId: 2 });
+    const page = await listOpportunities({
+      limit: 20,
+      offset: 40,
+      sourceIds: [2, 5],
+    });
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/opportunities?limit=20&offset=40&source_id=2",
+      "/api/opportunities?limit=20&offset=40&source_id=2&source_id=5",
       expect.objectContaining({ headers: { Accept: "application/json" } }),
     );
     expect(page.total).toBe(0);
@@ -194,10 +198,11 @@ describe("getFacets", () => {
     await getFacets({
       province: "Sindh",
       sector: "it & telecom",
+      sourceIds: [1],
       sourceKinds: ["government"],
     });
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/facets?province=Sindh&sector=it+%26+telecom&source_kind=government",
+      "/api/facets?province=Sindh&sector=it+%26+telecom&source_id=1&source_kind=government",
       expect.anything(),
     );
   });

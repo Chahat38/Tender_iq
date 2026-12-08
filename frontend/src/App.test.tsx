@@ -113,6 +113,7 @@ const sources: Source[] = [
     id: 1,
     name: "PPRA EPMS",
     adapter_type: "PPRAEpmsAdapter",
+    source_kind: "government",
     active: 1,
     robots_allowed: 1,
     terms_checked: 1,
@@ -193,6 +194,7 @@ const defaultBrowseParams = {
   limit: 20,
   offset: 0,
   sourceKinds: ["government", "corporate"],
+  sourceIds: undefined,
   location: undefined,
   category: undefined,
   province: undefined,
@@ -417,10 +419,16 @@ describe("App browse mode", () => {
     );
   });
 
-  it("filters by source type checkboxes (Government/Private) and specific source", async () => {
+  it("offers one Sources panel with kind checkboxes and multi-select", async () => {
     mockedListSources.mockResolvedValue([
       ...sources,
-      { ...sources[0], id: 7, name: "PIA Tenders", adapter_type: "PiaAdapter" },
+      {
+        ...sources[0],
+        id: 7,
+        name: "PIA Tenders",
+        adapter_type: "PiaAdapter",
+        source_kind: "corporate",
+      },
     ]);
     mockedFacets.mockResolvedValue({
       provinces: [],
@@ -436,37 +444,135 @@ describe("App browse mode", () => {
       "Re-tender for Maintenance Store Items SZHL FY 2026-27",
     );
 
-    const sourceType = screen.getByLabelText("Filter by source type");
-    const government = within(sourceType).getByRole("checkbox", { name: "Government" });
-    const privateBox = within(sourceType).getByRole("checkbox", { name: "Private" });
-    expect(government).toBeChecked();
-    expect(privateBox).toBeChecked();
+    const trigger = screen.getByLabelText("Filter by sources");
+    expect(trigger).toHaveTextContent("Sources");
+    fireEvent.click(trigger);
 
-    // specific source dropdown still available
-    const sourceSelect = screen.getByLabelText("Filter by source");
-    expect(within(sourceSelect).getByRole("option", { name: "All sources" })).toBeInTheDocument();
+    const panel = screen.getByRole("group", { name: "Source options" });
+    expect(
+      within(panel).getByRole("checkbox", { name: "Government" }),
+    ).toBeChecked();
+    expect(
+      within(panel).getByRole("checkbox", { name: "Private" }),
+    ).toBeChecked();
+    expect(
+      within(panel).getByRole("checkbox", { name: "PPRA EPMS" }),
+    ).not.toBeChecked();
 
-    fireEvent.click(privateBox); // Government only
+    fireEvent.click(
+      within(panel).getByRole("checkbox", { name: "PIA Tenders" }),
+    );
     await waitFor(() =>
       expect(mockedList).toHaveBeenLastCalledWith(
-        { ...defaultBrowseParams, sourceKinds: ["government"] },
+        { ...defaultBrowseParams, sourceIds: [7] },
+        expect.anything(),
+      ),
+    );
+    expect(screen.getByLabelText("Filter by sources")).toHaveTextContent(
+      "Sources (1)",
+    );
+
+    // Unchecking Private drops the corporate source from the selection.
+    fireEvent.click(
+      within(panel).getByRole("checkbox", { name: "Private" }),
+    );
+    await waitFor(() =>
+      expect(mockedList).toHaveBeenLastCalledWith(
+        {
+          ...defaultBrowseParams,
+          sourceKinds: ["government"],
+          sourceIds: undefined,
+        },
+        expect.anything(),
+      ),
+    );
+    expect(screen.getByLabelText("Filter by sources")).toHaveTextContent(
+      "Sources",
+    );
+  });
+
+  it("searches the Sources list and shows an empty state", async () => {
+    mockedListSources.mockResolvedValue([
+      ...sources,
+      {
+        ...sources[0],
+        id: 7,
+        name: "PIA Tenders",
+        adapter_type: "PiaAdapter",
+        source_kind: "corporate",
+      },
+    ]);
+    render(<App />);
+    await screen.findByText(
+      "Re-tender for Maintenance Store Items SZHL FY 2026-27",
+    );
+    fireEvent.click(screen.getByLabelText("Filter by sources"));
+    const panel = screen.getByRole("group", { name: "Source options" });
+
+    fireEvent.change(within(panel).getByLabelText("Search sources"), {
+      target: { value: "pia" },
+    });
+    expect(
+      within(panel).getByRole("checkbox", { name: "PIA Tenders" }),
+    ).toBeInTheDocument();
+    expect(
+      within(panel).queryByRole("checkbox", { name: "PPRA EPMS" }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.change(within(panel).getByLabelText("Search sources"), {
+      target: { value: "nothing" },
+    });
+    expect(within(panel).getByText("No sources found")).toBeInTheDocument();
+  });
+
+  it("selects all visible sources and clears them", async () => {
+    mockedListSources.mockResolvedValue([
+      ...sources,
+      {
+        ...sources[0],
+        id: 7,
+        name: "PIA Tenders",
+        adapter_type: "PiaAdapter",
+        source_kind: "corporate",
+      },
+    ]);
+    render(<App />);
+    await screen.findByText(
+      "Re-tender for Maintenance Store Items SZHL FY 2026-27",
+    );
+    fireEvent.click(screen.getByLabelText("Filter by sources"));
+    const panel = screen.getByRole("group", { name: "Source options" });
+
+    fireEvent.click(within(panel).getByRole("button", { name: "Select all" }));
+    await waitFor(() =>
+      expect(mockedList).toHaveBeenLastCalledWith(
+        { ...defaultBrowseParams, sourceIds: [1, 7] },
         expect.anything(),
       ),
     );
 
-    // pick a specific source while Government selected
-    fireEvent.change(sourceSelect, { target: { value: "1" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Clear" }));
     await waitFor(() =>
       expect(mockedList).toHaveBeenLastCalledWith(
-        { ...defaultBrowseParams, sourceKinds: ["government"], sourceId: 1 },
+        { ...defaultBrowseParams, sourceIds: undefined },
         expect.anything(),
       ),
     );
 
-    fireEvent.click(government); // none selected => treat as all source types
+    // "Clear all filters" resets the Sources filter too.
+    fireEvent.click(within(panel).getByRole("button", { name: "Select all" }));
     await waitFor(() =>
       expect(mockedList).toHaveBeenLastCalledWith(
-        { ...defaultBrowseParams, sourceKinds: undefined, sourceId: 1 },
+        { ...defaultBrowseParams, sourceIds: [1, 7] },
+        expect.anything(),
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Clear all filters" }),
+    );
+    await waitFor(() =>
+      expect(mockedList).toHaveBeenLastCalledWith(
+        defaultBrowseParams,
         expect.anything(),
       ),
     );

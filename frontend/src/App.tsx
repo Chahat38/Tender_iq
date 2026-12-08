@@ -197,7 +197,8 @@ export default function App() {
       {
         sourceKinds:
           filters.sourceKinds.length === 0 ? undefined : filters.sourceKinds,
-        sourceId: filters.sourceId ?? undefined,
+        sourceIds:
+          filters.sourceIds.length > 0 ? filters.sourceIds : undefined,
         location: filters.location || undefined,
         category: filters.category || undefined,
         province: filters.province || undefined,
@@ -226,7 +227,7 @@ export default function App() {
     return () => controller.abort();
   }, [
     filters.sourceKinds,
-    filters.sourceId,
+    filters.sourceIds,
     filters.location,
     filters.category,
     filters.province,
@@ -258,7 +259,8 @@ export default function App() {
             ...params,
             sourceKinds:
               filters.sourceKinds.length === 0 ? undefined : filters.sourceKinds,
-            sourceId: filters.sourceId ?? undefined,
+            sourceIds:
+              filters.sourceIds.length > 0 ? filters.sourceIds : undefined,
             location: filters.location || undefined,
             category: filters.category || undefined,
             province: filters.province || undefined,

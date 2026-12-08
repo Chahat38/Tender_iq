@@ -123,6 +123,7 @@ class SourceOut(BaseModel):
     id: int
     name: str
     adapter_type: str
+    source_kind: str | None = None
     active: int
     robots_allowed: int | None = None
     terms_checked: int | None = None
@@ -675,6 +676,31 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             if row.get("adapter_type") in adapter_types
         ]
 
+    def _requested_source_ids(
+        source_ids: list[int] | None,
+        kinds: list[str] | None,
+    ) -> list[int] | None:
+        """Combine picked sources with the source-family filter.
+
+        No picked ids and no kinds means every source (``None``). With
+        ids picked, the family narrows them; with only kinds, the family's
+        sources are used. An empty result means "no rows", never "ignore
+        the filter" (the same contract as :meth:`_source_ids_for_kinds`).
+        """
+        if source_ids and any(source_id < 1 for source_id in source_ids):
+            # Query(ge=1) cannot validate list items on this FastAPI
+            # version, so the repeated parameter is checked here.
+            raise HTTPException(
+                status_code=422, detail="source_id must be at least 1"
+            )
+        kind_ids = _source_ids_for_kinds(kinds)
+        if not source_ids:
+            return kind_ids
+        if kind_ids is None:
+            return list(source_ids)
+        allowed = set(kind_ids)
+        return [source_id for source_id in source_ids if source_id in allowed]
+
     def _get_index() -> SearchIndex:
         """Return the shared FTS5 index, creating it on first use.
 
@@ -817,10 +843,28 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
 
     @app.get("/sources", response_model=list[SourceOut], tags=["sources"])
     def list_sources() -> list[SourceOut]:
-        """All registered procurement sources and their latest health."""
+        """All registered procurement sources and their latest health.
+
+        ``source_kind`` comes from the registry spec that owns the row's
+        ``adapter_type``; a source with no registry entry reports ``None``.
+        """
         with data_lock:
             rows = _get_storage().list_sources()
-        return [SourceOut(**row) for row in rows]
+        kind_by_adapter = {
+            spec.adapter_type: spec.source_kind
+            for spec in SOURCE_REGISTRY.values()
+        }
+        return [
+            SourceOut(
+                **{
+                    **row,
+                    "source_kind": kind_by_adapter.get(
+                        str(row.get("adapter_type"))
+                    ),
+                }
+            )
+            for row in rows
+        ]
 
     @app.get("/coverage", response_model=list[CoverageOut], tags=["sources"])
     def coverage() -> list[CoverageOut]:
@@ -883,7 +927,11 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             20, ge=0, le=_API_LIMIT_MAX, description="Page size (0 returns no rows)."
         ),
         offset: int = Query(0, ge=0),
-        source_id: int | None = Query(None, ge=1),
+        source_id: list[int] | None = Query(
+            None,
+            description="Only tenders from these sources (repeat the "
+            "parameter to pick several); omitted means every source.",
+        ),
         source_kind: list[Literal["government", "corporate"]] | None = Query(
             None,
             description="Only tenders whose source is a government portal "
@@ -975,7 +1023,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         return _query_opportunities(
             limit=limit,
             offset=offset,
-            source_id=source_id,
+            source_id=None,
             location=location,
             category=category,
             organization=organization,
@@ -991,7 +1039,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             procurement_type=procurement_type,
             sort=sort,
             include_duplicates=include_duplicates,
-            source_ids=_source_ids_for_kinds(source_kind),
+            source_ids=_requested_source_ids(source_id, source_kind),
             exclude_expired=(
                 datetime.now(timezone.utc)
                 if (deadline_after is None
@@ -1116,7 +1164,12 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
 
     @app.get("/facets", response_model=FacetsOut, tags=["opportunities"])
     def facets(
-        source_id: int | None = Query(None, ge=1),
+        source_id: list[int] | None = Query(
+            None,
+            description="Restrict the facet options to these sources "
+            "(repeat the parameter to pick several); omitted means every "
+            "source.",
+        ),
         source_kind: list[Literal["government", "corporate"]] | None = Query(
             None,
             description="Restrict the facet options to one source family; "
@@ -1140,7 +1193,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         lists to its dropdowns, so every combination a user can build
         returns at least one tender.
         """
-        source_ids = _source_ids_for_kinds(source_kind)
+        source_ids = _requested_source_ids(source_id, source_kind)
         exclude_expired = (
             datetime.now(timezone.utc)
             if deadline_from is None and deadline_to is None
@@ -1148,7 +1201,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         )
         with data_lock:
             raw = _get_storage().list_facets(
-                source_id=source_id,
+                source_id=None,
                 source_ids=source_ids,
                 location=location,
                 category=category,

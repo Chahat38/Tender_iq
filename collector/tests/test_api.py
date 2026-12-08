@@ -120,6 +120,9 @@ class TestSources:
         row = harness.client.get("/sources").json()[0]
         assert row["opportunity_count"] == 1
         assert row["consecutive_failures"] == 0
+        # The harness registers adapter "example", which has no registry
+        # spec, so the kind is reported as unknown rather than guessed.
+        assert row["source_kind"] is None
         assert row["base_url"] is None
         assert row["last_success_at"] is None
         assert "last_error" in row

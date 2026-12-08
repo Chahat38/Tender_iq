@@ -10,6 +10,7 @@ export interface Source {
   id: number;
   name: string;
   adapter_type: string;
+  source_kind: string | null;
   active: number;
   robots_allowed: number | null;
   terms_checked: number | null;

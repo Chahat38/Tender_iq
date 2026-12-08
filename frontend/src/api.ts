@@ -111,8 +111,8 @@ export type SourceKind = "government" | "corporate";
 export interface ListParams {
   limit?: number;
   offset?: number;
-  /** Restrict to one registered source (browse mode only). */
-  sourceId?: number;
+  /** Restrict to these registered sources (browse mode only). */
+  sourceIds?: number[];
   /** Restrict to source kinds: government portals and/or corporate
    * (state-owned enterprises publishing their own tenders). */
   sourceKinds?: SourceKind[];
@@ -150,7 +150,6 @@ export function listOpportunities(
   const query = queryString({
       limit: params.limit,
       offset: params.offset,
-      source_id: params.sourceId,
       location: params.location,
       category: params.category,
       province: params.province,
@@ -164,11 +163,17 @@ export function listOpportunities(
       deadline_from: params.deadlineFrom,
       deadline_to: params.deadlineTo,
     });
-  // Repeated params: source_kind=government&source_kind=corporate.
+  // Repeated params: source_id=1&source_id=2 and
+  // source_kind=government&source_kind=corporate.
+  const sourceIds = (params.sourceIds ?? [])
+    .map((sourceId) => `source_id=${sourceId}`)
+    .join("&");
   const kinds = (params.sourceKinds ?? [])
     .map((kind) => `source_kind=${encodeURIComponent(kind)}`)
     .join("&");
-  const search = [query.replace(/^\?/, ""), kinds].filter(Boolean).join("&");
+  const search = [query.replace(/^\?/, ""), sourceIds, kinds]
+    .filter(Boolean)
+    .join("&");
   return requestJson<OpportunityPage>(
     `/opportunities${search ? `?${search}` : ""}`,
     signal,
@@ -298,7 +303,6 @@ export function getFacets(
   signal?: AbortSignal,
 ): Promise<Facets> {
   const query = queryString({
-    source_id: params.sourceId,
     location: params.location,
     category: params.category,
     province: params.province,
@@ -309,10 +313,15 @@ export function getFacets(
     deadline_to: params.deadlineTo,
     include_duplicates: params.includeDuplicates,
   });
+  const sourceIds = (params.sourceIds ?? [])
+    .map((sourceId) => `source_id=${sourceId}`)
+    .join("&");
   const kinds = (params.sourceKinds ?? [])
     .map((kind) => `source_kind=${encodeURIComponent(kind)}`)
     .join("&");
-  const search = [query.replace(/^\?/, ""), kinds].filter(Boolean).join("&");
+  const search = [query.replace(/^\?/, ""), sourceIds, kinds]
+    .filter(Boolean)
+    .join("&");
   return requestJson<Facets>(`/facets${search ? `?${search}` : ""}`, signal);
 }
 

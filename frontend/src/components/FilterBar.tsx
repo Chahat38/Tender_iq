@@ -1,4 +1,4 @@
-import { type ChangeEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import type { SourceKind } from "../api";
 import {
   IT_CATEGORIES,
@@ -9,8 +9,9 @@ import {
 import { SearchableSelect } from "./SearchableSelect";
 
 /**
- * All browse-mode filters in one bar: Source type checkboxes
- * (Government / Private), province, city, industry (IT-only choices,
+ * All browse-mode filters in one bar: one Sources panel (search,
+ * Government / Private checkboxes and a multi-select source list),
+ * province, city, industry (IT-only choices,
  * "All industries" by default), category, department and procurement type
  * plus a deadline date range, an order switch (newest / closing soon) and
  * a toggle that reveals mirrored duplicate listings.
@@ -27,8 +28,8 @@ const DEFAULT_SOURCE_KINDS: SourceKind[] = ["government", "corporate"];
 export interface FilterValues {
   /** Selected source families; both selected by default. */
   sourceKinds: SourceKind[];
-  /** One registered source (portal); null means all sources. */
-  sourceId: number | null;
+  /** Picked sources (portals); empty means all sources. */
+  sourceIds: number[];
   location: string;
   category: string;
   province: string;
@@ -48,7 +49,7 @@ export interface FilterValues {
 /** No industry selected by default: every tender stays visible. */
 export const EMPTY_FILTERS: FilterValues = {
   sourceKinds: [...DEFAULT_SOURCE_KINDS],
-  sourceId: null,
+  sourceIds: [],
   location: "",
   category: "",
   province: "",
@@ -73,7 +74,7 @@ function hasDefaultSourceKinds(sourceKinds: SourceKind[]): boolean {
 export function filtersAreDefault(filters: FilterValues): boolean {
   return (
     hasDefaultSourceKinds(filters.sourceKinds) &&
-    filters.sourceId === null &&
+    filters.sourceIds.length === 0 &&
     filters.location === "" &&
     filters.category === "" &&
     filters.province === "" &&
@@ -90,7 +91,7 @@ export function filtersAreDefault(filters: FilterValues): boolean {
 function activeFilterCount(filters: FilterValues): number {
   let count = 0;
   if (!hasDefaultSourceKinds(filters.sourceKinds)) count += 1;
-  if (filters.sourceId !== null) count += 1;
+  if (filters.sourceIds.length > 0) count += 1;
   if (filters.location) count += 1;
   if (filters.category) count += 1;
   if (filters.province) count += 1;
@@ -106,7 +107,12 @@ function activeFilterCount(filters: FilterValues): number {
 
 interface FilterBarProps {
   values: FilterValues;
-  sources: { id: number; name: string; adapter_type: string }[];
+  sources: {
+    id: number;
+    name: string;
+    adapter_type: string;
+    source_kind?: string | null;
+  }[];
   locations: string[];
   categories: string[];
   provinces: string[];
@@ -211,6 +217,210 @@ function toggleSourceKind(
   return selected.filter((item) => item !== kind);
 }
 
+/** The two source families, in display order. */
+const SOURCE_KIND_OPTIONS: { value: SourceKind; label: string }[] = [
+  { value: "government", label: "Government" },
+  { value: "corporate", label: "Private" },
+];
+
+/** A source's family, preferring the kind the API reports. */
+function sourceKindOf(source: {
+  adapter_type: string;
+  source_kind?: string | null;
+}): SourceKind {
+  if (source.source_kind === "government" || source.source_kind === "corporate") {
+    return source.source_kind;
+  }
+  return isCorporate(source.adapter_type) ? "corporate" : "government";
+}
+
+/**
+ * One "Sources" control: a button that opens a panel holding a search
+ * box, the Government/Private checkboxes and a scrollable multi-select
+ * list of every source. Picked sources narrow the results to those
+ * portals; with none picked the Government/Private checkboxes alone
+ * decide which families show. Unchecking a family drops its sources
+ * from the selection so the two controls can never disagree.
+ */
+function SourcesFilter({
+  sources,
+  values,
+  disabled,
+  onChange,
+}: {
+  sources: FilterBarProps["sources"];
+  values: FilterValues;
+  disabled: boolean;
+  onChange: (values: FilterValues) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    function onPointerDown(event: MouseEvent) {
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(event.target as Node)
+      ) {
+        setOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [open]);
+
+  const needle = query.trim().toLowerCase();
+  const visible = sources.filter(
+    (source) =>
+      values.sourceKinds.includes(sourceKindOf(source)) &&
+      source.name.toLowerCase().includes(needle),
+  );
+
+  function setSourceIds(sourceIds: number[]) {
+    onChange({ ...values, sourceIds });
+  }
+
+  function toggleKind(kind: SourceKind, checked: boolean) {
+    const sourceKinds = toggleSourceKind(values.sourceKinds, kind, checked);
+    const allowed = new Set(
+      sources
+        .filter((source) => sourceKinds.includes(sourceKindOf(source)))
+        .map((source) => source.id),
+    );
+    onChange({
+      ...values,
+      sourceKinds,
+      sourceIds: values.sourceIds.filter((id) => allowed.has(id)),
+    });
+  }
+
+  const summary =
+    values.sourceIds.length > 0
+      ? `Sources (${values.sourceIds.length})`
+      : "Sources";
+
+  return (
+    <div ref={containerRef} className="relative">
+      <button
+        type="button"
+        aria-label="Filter by sources"
+        aria-expanded={open}
+        onClick={() => setOpen((current) => !current)}
+        disabled={disabled}
+        className={`${FIELD_CLASS} flex items-center justify-between gap-2 text-left`}
+      >
+        <span className="truncate">{summary}</span>
+        <svg
+          viewBox="0 0 24 24"
+          className="h-3.5 w-3.5 shrink-0 text-slate-500"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="m6 9 6 6 6-6" />
+        </svg>
+      </button>
+      {open ? (
+        <div
+          role="group"
+          aria-label="Source options"
+          className="absolute left-0 top-full z-30 mt-1 w-80 max-w-[calc(100vw-2rem)] rounded-lg border border-slate-700 bg-slate-900 p-2.5 shadow-xl shadow-slate-950/60"
+        >
+          <input
+            type="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            aria-label="Search sources"
+            placeholder="Search sources…"
+            className={FIELD_CLASS}
+          />
+          <div className="mt-2 flex items-center gap-4">
+            {SOURCE_KIND_OPTIONS.map((option) => (
+              <label
+                key={option.value}
+                className="flex cursor-pointer select-none items-center gap-2 text-sm text-slate-300"
+              >
+                <input
+                  type="checkbox"
+                  checked={values.sourceKinds.includes(option.value)}
+                  disabled={disabled}
+                  onChange={(event) =>
+                    toggleKind(option.value, event.target.checked)
+                  }
+                  className="h-4 w-4 rounded border-slate-600 bg-slate-800 accent-sky-500"
+                />
+                {option.label}
+              </label>
+            ))}
+          </div>
+          <div className="mt-2 flex items-center justify-between border-b border-slate-800 pb-1.5 text-xs font-medium">
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() =>
+                setSourceIds(
+                  Array.from(
+                    new Set([
+                      ...values.sourceIds,
+                      ...visible.map((source) => source.id),
+                    ]),
+                  ),
+                )
+              }
+              className="rounded px-1.5 py-1 text-sky-300 transition hover:bg-slate-800 disabled:opacity-40"
+            >
+              Select all
+            </button>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => setSourceIds([])}
+              className="rounded px-1.5 py-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200 disabled:opacity-40"
+            >
+              Clear
+            </button>
+          </div>
+          <ul className="mt-1 max-h-56 space-y-0.5 overflow-y-auto pr-1">
+            {visible.length === 0 ? (
+              <li className="px-2 py-3 text-sm text-slate-500">
+                No sources found
+              </li>
+            ) : (
+              visible.map((source) => (
+                <li key={source.id}>
+                  <label className="flex cursor-pointer select-none items-center gap-2 rounded px-2 py-1.5 text-sm text-slate-300 transition hover:bg-slate-800">
+                    <input
+                      type="checkbox"
+                      checked={values.sourceIds.includes(source.id)}
+                      disabled={disabled}
+                      onChange={(event) =>
+                        setSourceIds(
+                          event.target.checked
+                            ? [...values.sourceIds, source.id]
+                            : values.sourceIds.filter((id) => id !== source.id),
+                        )
+                      }
+                      className="h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-800 accent-sky-500"
+                    />
+                    <span className="truncate">{source.name}</span>
+                  </label>
+                </li>
+              ))
+            )}
+          </ul>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function FilterBar(props: FilterBarProps) {
   const {
     values,
@@ -224,12 +434,6 @@ export function FilterBar(props: FilterBarProps) {
     disabled,
   } = props;
   const applied = activeFilterCount(values);
-  const sourceOptions: { value: SourceKind; label: string }[] = [
-    { value: "government", label: "Government" },
-    { value: "corporate", label: "Private" },
-  ];
-  const governmentSources = sources.filter((source) => !isCorporate(source.adapter_type));
-  const corporateSources = sources.filter((source) => isCorporate(source.adapter_type));
 
   return (
     <div
@@ -269,71 +473,13 @@ export function FilterBar(props: FilterBarProps) {
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
         <div>
-          <FieldLabel>Source type</FieldLabel>
-          <div
-            aria-label="Filter by source type"
-            className={`${FIELD_CLASS} flex min-h-[42px] flex-wrap items-center gap-x-4 gap-y-2`}
-          >
-            {sourceOptions.map((option) => (
-              <label
-                key={option.value}
-                className="flex cursor-pointer items-center gap-2 text-sm text-slate-200"
-              >
-                <input
-                  type="checkbox"
-                  checked={values.sourceKinds.includes(option.value)}
-                  disabled={disabled}
-                  onChange={(event) =>
-                    props.onChange({
-                      ...values,
-                      sourceKinds: toggleSourceKind(
-                        values.sourceKinds,
-                        option.value,
-                        event.target.checked,
-                      ),
-                    })
-                  }
-                  className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-sky-500 accent-sky-500 focus:ring-sky-500 disabled:cursor-not-allowed disabled:opacity-40"
-                />
-                <span>{option.label}</span>
-              </label>
-            ))}
-          </div>
-
-        </div>
-
-        <div>
-          <FieldLabel>Source</FieldLabel>
-          <select
-            value={values.sourceId ?? ""}
-            onChange={change("sourceId", props, (e) =>
-              e.target.value === "" ? null : Number(e.target.value),
-            )}
+          <FieldLabel>Sources</FieldLabel>
+          <SourcesFilter
+            sources={sources}
+            values={values}
             disabled={disabled}
-            aria-label="Filter by source"
-            title="Specific source (portal). Works with Government/Private selection."
-            className={FIELD_CLASS}
-          >
-            <option value="">All sources</option>
-            {governmentSources.length > 0 ? (
-              <optgroup label="Government">
-                {governmentSources.map((source) => (
-                  <option key={source.id} value={source.id}>
-                    {source.name}
-                  </option>
-                ))}
-              </optgroup>
-            ) : null}
-            {corporateSources.length > 0 ? (
-              <optgroup label="Corporate">
-                {corporateSources.map((source) => (
-                  <option key={source.id} value={source.id}>
-                    {source.name}
-                  </option>
-                ))}
-              </optgroup>
-            ) : null}
-          </select>
+            onChange={props.onChange}
+          />
         </div>
 
         <div>

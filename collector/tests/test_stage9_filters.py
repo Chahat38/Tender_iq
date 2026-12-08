@@ -420,6 +420,41 @@ class TestApiSourceKindFilter:
         ).json()
         assert [row["external_id"] for row in body["opportunities"]] == ["302"]
 
+    def test_sources_expose_their_kind(self, client) -> None:
+        kinds = {
+            row["name"]: row["source_kind"]
+            for row in client.get("/sources").json()
+        }
+        assert kinds["PPRA EPMS"] == "government"
+        assert kinds["PIA Tenders"] == "corporate"
+
+    def test_repeated_source_id_picks_several(self, client) -> None:
+        ids = [row["id"] for row in client.get("/sources").json()]
+        single = client.get(
+            "/opportunities", params={"source_id": ids[0]}
+        ).json()
+        assert single["total"] == 1
+        both = client.get(
+            "/opportunities",
+            params=[("source_id", ids[0]), ("source_id", ids[1])],
+        ).json()
+        assert {row["external_id"] for row in both["opportunities"]} == {
+            "301",
+            "302",
+        }
+
+    def test_source_id_intersects_with_kind(self, client) -> None:
+        corporate = next(
+            row
+            for row in client.get("/sources").json()
+            if row["source_kind"] == "corporate"
+        )
+        body = client.get(
+            "/opportunities",
+            params={"source_id": corporate["id"], "source_kind": "government"},
+        ).json()
+        assert body["total"] == 0
+
     def test_locations_follow_the_province(self, client) -> None:
         sindh = client.get(
             "/locations", params={"include_all": "true", "province": "Sindh"}
