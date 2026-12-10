@@ -77,8 +77,8 @@ def record_robots_status(
     status: bool | None,
 ) -> str:
     """Human-readable robots verdict for reports."""
-    if status is True:
+    if status is None:
+        return "robots=unknown"
+    if status:
         return "robots=allow"
-    if status is False:
-        return "robots=DISALLOW"
-    return "robots=unknown"
+    return "robots=DISALLOW"
