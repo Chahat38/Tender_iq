@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import json
 import logging
+import mimetypes
 import os
 import sqlite3
 import sys
@@ -73,7 +74,7 @@ from typing import Any, Literal, Mapping, Union
 
 from fastapi import FastAPI, HTTPException, Path as FastAPIPath, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, field_validator
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -82,11 +83,13 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 import ai_endpoints  # noqa: E402
 from ai import Analysis, analyze  # noqa: E402
+from documents import DOCUMENTS_DIR, resolve_document_path  # noqa: E402
 from registry import SOURCE_CATALOG, SOURCE_REGISTRY  # noqa: E402
 from search import SearchIndex  # noqa: E402
 from storage import NULL_DEADLINE_FILTER, Storage  # noqa: E402
 from storage_postgres import PostgresStorage  # noqa: E402
 from taxonomy import (  # noqa: E402
+    SECTOR_LABELS,
     all_cities,
     cities_for_province,
     find_city,
@@ -154,12 +157,28 @@ class CoverageOut(BaseModel):
     last_error: str | None = None
 
 
+class DocumentPreviewOut(BaseModel):
+    """A document link shown in the list view (no file, no download state).
+
+    Only what the table needs to render a button: where the document lives
+    and what to call it.
+    """
+
+    url: str
+    filename: str | None = None
+
+
 class OpportunityOut(BaseModel):
     """Source-recorded fields of one opportunity.
 
     ``raw_content`` and the internal dedup columns (``is_primary``,
     ``duplicate_group_id``) are deliberately not exposed. Datetime-ish
     columns are returned as ISO-8601 strings exactly as stored.
+
+    ``documents`` carries at most the first three document links and
+    ``document_count`` the full number, so a list row can show the real
+    document links instead of the tender page. Both are additive: a row
+    without documents answers ``[]`` and ``0``.
     """
 
     id: int
@@ -176,20 +195,36 @@ class OpportunityOut(BaseModel):
     province: str | None = None
     category: str | None = None
     sector: str | None = None
+    secondary_sector: str | None = None
+    sector_source: str | None = None
     department: str | None = None
     procurement_type: str | None = None
     content_hash: str
     first_seen_at: str
     last_seen_at: str
     last_verified_at: str
+    documents: list[DocumentPreviewOut] = Field(default_factory=list)
+    document_count: int = 0
 
 
 class DocumentOut(BaseModel):
-    """One document attached to an opportunity."""
+    """One document attached to an opportunity.
+
+    ``storage_path`` and the raw bytes are never exposed; the extraction
+    columns say how the text was read (text layer or OCR) and how many
+    pages it covered.
+    """
 
     id: int
     url: str
     filename: str | None = None
+    extraction_status: str | None = None
+    extraction_method: str | None = None
+    page_count: int | None = None
+    ocr_pages: int | None = None
+    ocr_confidence: float | None = None
+    #: True when the collector holds a local copy under the documents root.
+    stored: bool = False
 
 
 class UpdateOut(BaseModel):
@@ -203,11 +238,43 @@ class UpdateOut(BaseModel):
     update_type: str
 
 
+class ExtractedFieldOut(BaseModel):
+    """One value read from a document, with its evidence."""
+
+    field_name: str
+    value: str | None = None
+    page: int | None = None
+    source_sentence: str | None = None
+    method: str = "rule"
+    confidence: float | None = None
+
+
+class SectorCorrectionIn(BaseModel):
+    """Body of the "wrong industry" correction.
+
+    The app has no sign-in layer yet, so the caller supplies the user id
+    it is acting for; the correction row records it for the weekly
+    labelled-data export.
+    """
+
+    user_id: str = Field(..., min_length=1, max_length=128)
+    sector: str = Field(..., min_length=1, max_length=80)
+
+
+class PreferencesIn(BaseModel):
+    """Saved browse filters that the alert worker must also apply."""
+
+    sectors: list[str] = Field(default_factory=list, max_length=50)
+    source_ids: list[int] = Field(default_factory=list, max_length=100)
+    buyers: list[str] = Field(default_factory=list, max_length=50)
+
+
 class OpportunityDetailOut(OpportunityOut):
     """One opportunity plus its documents and update history."""
 
     documents: list[DocumentOut] = Field(default_factory=list)
     updates: list[UpdateOut] = Field(default_factory=list)
+    extracted_fields: list[ExtractedFieldOut] = Field(default_factory=list)
 
 
 class DuplicateOut(BaseModel):
@@ -463,6 +530,22 @@ class OpportunityFilter(BaseModel):
         max_length=80,
         description="Keep rows whose stored procurement type equals this "
         "value case-insensitively (use /procurement_types for valid values).",
+    )
+    exclude: str | None = Field(
+        None,
+        max_length=700,
+        description="Comma-separated words to hide (max 10); the buyer "
+        "name is never read.",
+    )
+    status: Literal["open", "closing", "closed"] | None = Field(
+        None,
+        description="open = no deadline or future; closing = next 7 "
+        "days; closed = deadline passed.",
+    )
+    buyer: str | None = Field(
+        None,
+        max_length=160,
+        description="Buyer typeahead: substring on the organization name.",
     )
     sort: Literal["newest", "closing"] = Field(
         "newest",
@@ -740,6 +823,9 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         sort: str = "newest",
         include_duplicates: bool = False,
         exclude_expired: datetime | None = None,
+        exclude: str | None = None,
+        status: str | None = None,
+        buyer: str | None = None,
     ) -> OpportunityPage:
         """Shared read path for GET /opportunities and the POST filter.
 
@@ -770,6 +856,9 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 procurement_type=procurement_type,
                 sort=sort,
                 exclude_expired=exclude_expired,
+                exclude=exclude,
+                status=status,
+                buyer=buyer,
             )
             total = storage.count_opportunities(
                 source_id=source_id,
@@ -787,6 +876,9 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 primary_only=not include_duplicates,
                 procurement_type=procurement_type,
                 exclude_expired=exclude_expired,
+                exclude=exclude,
+                status=status,
+                buyer=buyer,
             )
         return OpportunityPage(
             total=total,
@@ -831,6 +923,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 "ai_dedup": "POST /ai/dedup",
                 "ai_rfp": "POST /ai/rfp",
                 "notifications": "/notifications",
+                "preferences": "GET/PUT /profiles/{user_id}/preferences",
                 "search": "/search?q=QUERY",
                 "alerts": "/alerts?user_id=USER_ID",
                 "matches": "/matches?user_id=USER_ID",
@@ -983,6 +1076,23 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             description="Keep rows whose stored department equals this value "
             "case-insensitively (use /departments for valid values).",
         ),
+        exclude: str | None = Query(
+            None,
+            max_length=700,
+            description="Comma-separated words to hide (max 10); a tender "
+            "drops out when a term appears in title, description or "
+            "category, never because of the buyer name.",
+        ),
+        status: Literal["open", "closing", "closed"] | None = Query(
+            None,
+            description="open = no deadline or future; closing = next 7 "
+            "days; closed = deadline passed.",
+        ),
+        buyer: str | None = Query(
+            None,
+            max_length=160,
+            description="Buyer typeahead: substring on the organisation name.",
+        ),
         deadline_from: str | None = Query(
             None,
             pattern=r"^\d{4}-\d{2}-\d{2}$",
@@ -1045,6 +1155,9 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 deadline_after if deadline_after is not None else NULL_DEADLINE_FILTER
             ),
             procurement_type=procurement_type,
+            exclude=exclude,
+            buyer=buyer,
+            status=status,
             sort=sort,
             include_duplicates=include_duplicates,
             source_ids=source_id,
@@ -1198,6 +1311,9 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         sector: str | None = Query(None, max_length=80),
         department: str | None = Query(None, max_length=80),
         procurement_type: str | None = Query(None, max_length=80),
+        exclude: str | None = Query(None, max_length=700),
+        status: Literal["open", "closing", "closed"] | None = Query(None),
+        buyer: str | None = Query(None, max_length=160),
         deadline_from: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
         deadline_to: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
         include_duplicates: bool = Query(False),
@@ -1236,6 +1352,9 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 deadline_to=deadline_to,
                 primary_only=not include_duplicates,
                 exclude_expired=exclude_expired,
+                exclude=exclude,
+                status=status,
+                buyer=buyer,
             )
             
         # Province and city facets are stored as free text; answer the
@@ -1292,6 +1411,9 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             deadline_before=body.deadline_before,
             deadline_after=deadline_after,
             procurement_type=body.procurement_type,
+            exclude=body.exclude,
+            status=body.status,
+            buyer=body.buyer,
             sort=body.sort,
             include_duplicates=body.include_duplicates,
             source_kinds=body.source_kind,
@@ -1315,12 +1437,96 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                     detail=f"opportunity {opportunity_id} not found",
                 )
             documents = storage.get_documents(opportunity_id)
+            documents_root = Path(
+                os.environ.get("TENDERSCOUT_DOCUMENTS_DIR") or DOCUMENTS_DIR
+            )
+            for item in documents:
+                relative = item.get("storage_path")
+                item["stored"] = bool(relative) and resolve_document_path(
+                    str(relative), documents_root
+                ).is_file()
             updates = storage.get_updates(opportunity_id)
+            extracted = storage.get_extracted_fields(opportunity_id)
         return OpportunityDetailOut(
             **row,
             documents=[DocumentOut(**doc) for doc in documents],
             updates=[UpdateOut(**upd) for upd in updates],
+            extracted_fields=[
+                ExtractedFieldOut(**field) for field in extracted
+            ],
         )
+
+    @app.get("/documents/{document_id}/file", tags=["documents"])
+    def document_file(
+        document_id: int = FastAPIPath(..., ge=1),
+    ) -> FileResponse:
+        """Download the stored copy of an attached document.
+
+        Only files the collector already stored are served; the original
+        source URL stays the primary link. The path comes from the database
+        and is checked to stay inside the documents root.
+        """
+        with data_lock:
+            doc = _get_storage().get_document(document_id)
+        storage_path = doc.get("storage_path") if doc else None
+        if not doc or not storage_path:
+            raise HTTPException(status_code=404, detail="stored file not found")
+        root = Path(
+            os.environ.get("TENDERSCOUT_DOCUMENTS_DIR") or DOCUMENTS_DIR
+        ).resolve()
+        path = resolve_document_path(str(storage_path), root).resolve()
+        try:
+            path.relative_to(root)
+        except ValueError:
+            raise HTTPException(
+                status_code=404, detail="stored file not found"
+            ) from None
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="stored file not found")
+        filename = str(doc.get("filename") or path.name)
+        media_type = mimetypes.guess_type(filename)[0]
+        if media_type is None:
+            # Source filenames are often query strings ("pdf?file=...").
+            with path.open("rb") as handle:
+                head = handle.read(5)
+            if head.startswith(b"%PDF"):
+                media_type = "application/pdf"
+                if not filename.lower().endswith(".pdf"):
+                    filename += ".pdf"
+        media_type = media_type or "application/octet-stream"
+        return FileResponse(path, filename=filename, media_type=media_type)
+
+    @app.post(
+        "/opportunities/{opportunity_id}/sector-correction",
+        tags=["opportunities"],
+    )
+    def correct_sector(
+        body: SectorCorrectionIn,
+        opportunity_id: int = FastAPIPath(..., ge=1),
+    ) -> dict[str, Any]:
+        """Override the industry of one tender (user correction).
+
+        The correction is stored with the old value and applied at once;
+        ``--reclassify-sector`` never overwrites a user correction.
+        """
+        canonical = {label.lower(): label for label in SECTOR_LABELS}.get(
+            body.sector.strip().lower()
+        )
+        if canonical is None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"unknown sector; use one of: {', '.join(SECTOR_LABELS)}",
+            )
+        with data_lock:
+            result = _get_storage().add_sector_correction(
+                opportunity_id, user_id=body.user_id, new_sector=canonical
+            )
+        if result is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"opportunity {opportunity_id} not found",
+            )
+        return result
 
     @app.get(
         "/opportunities/{opportunity_id}/analysis",
@@ -1464,6 +1670,15 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         procurement_type: str | None = Query(
             None, max_length=80, description="Exact stored procurement type."
         ),
+        exclude: str | None = Query(
+            None,
+            max_length=700,
+            description="Comma-separated words to hide (max 10); a hit "
+            "drops out when a term appears in its title, description or "
+            "category, never because of the buyer name.",
+        ),
+        status: Literal["open", "closing", "closed"] | None = Query(None),
+        buyer: str | None = Query(None, max_length=160),
         deadline_from: str | None = Query(
             None,
             pattern=r"^\d{4}-\d{2}-\d{2}$",
@@ -1530,6 +1745,9 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                     deadline_from=deadline_from,
                     deadline_to=deadline_to,
                     procurement_type=procurement_type,
+                    exclude=exclude,
+                    status=status,
+                    buyer=buyer,
                     primary_only=False,
                 )
                 results = index.search(
@@ -1571,6 +1789,11 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             "this for 1/3/7/30-day buckets and picks its own thresholds.",
         ),
         limit: int = Query(50, ge=1, le=_API_LIMIT_MAX),
+        sector: str | None = Query(None, max_length=80),
+        source_id: list[int] | None = Query(None),
+        buyer: str | None = Query(None, max_length=160),
+        exclude: str | None = Query(None, max_length=700),
+        location: str | None = Query(None, max_length=120),
     ) -> NotificationsOut:
         """"New tenders" and "closing soon" buckets.
 
@@ -1579,11 +1802,49 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         deadline falls within the window (soonest first). The UI uses
         these for the notifications page and the browser Notification
         API. Only primary rows appear - duplicates are never notified.
+
+        The same industry / source / buyer / city / exclude filters as
+        the browse list apply here, through the shared filter engine, so
+        a notification never shows a tender the user filtered out.
         """
         with data_lock:
             storage = _get_storage()
-            new_rows = storage.list_new_tenders(window_days, limit=limit)
-            closing = storage.list_closing_soon(window_days, limit=limit)
+            if isinstance(storage, PostgresStorage):
+                clause, params = storage._opportunity_filter_params(
+                    source_id=None,
+                    source_ids=_requested_source_ids(source_id, None),
+                    deadline_before=None,
+                    deadline_after=NULL_DEADLINE_FILTER,
+                    location=location,
+                    sector=sector,
+                    buyer=buyer,
+                    exclude=exclude,
+                    primary_only=False,
+                )
+            else:
+                clause, params = storage.opportunity_filter_clause(
+                    source_id=None,
+                    source_ids=_requested_source_ids(source_id, None),
+                    deadline_before=None,
+                    deadline_after=NULL_DEADLINE_FILTER,
+                    location=location,
+                    sector=sector,
+                    buyer=buyer,
+                    exclude=exclude,
+                    primary_only=False,
+                )
+            new_rows = storage.list_new_tenders(
+                window_days,
+                limit=limit,
+                filter_clause=clause or None,
+                filter_params=params,
+            )
+            closing = storage.list_closing_soon(
+                window_days,
+                limit=limit,
+                filter_clause=clause or None,
+                filter_params=params,
+            )
         now_iso = datetime.now(timezone.utc).isoformat()
         return NotificationsOut(
             generated_at=now_iso,
@@ -1593,6 +1854,29 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             closing_soon=[OpportunityOut(**row) for row in closing],
             closing_total=len(closing),
         )
+
+    @app.get("/profiles/{user_id}/preferences", tags=["profiles"])
+    def get_preferences(user_id: str = FastAPIPath(..., min_length=1)) -> dict[str, Any]:
+        """Saved industry/source/buyer filters for one user."""
+        with data_lock:
+            return _get_storage().get_profile_preferences(user_id)
+
+    @app.put("/profiles/{user_id}/preferences", tags=["profiles"])
+    def put_preferences(
+        body: PreferencesIn,
+        user_id: str = FastAPIPath(..., min_length=1),
+    ) -> dict[str, Any]:
+        """Save the filters that the alert worker must also apply.
+
+        An empty list clears that preference (match every value).
+        """
+        with data_lock:
+            return _get_storage().save_profile_preferences(
+                user_id,
+                sectors=body.sectors,
+                source_ids=body.source_ids,
+                buyers=body.buyers,
+            )
 
     @app.post("/ai/analyze/{opportunity_id}", tags=["ai"])
     def ai_analyze(

@@ -40,6 +40,12 @@ export interface SourceCoverage {
   last_error: string | null;
 }
 
+/** One document link shown in the list row (DocumentPreviewOut). */
+export interface DocumentPreview {
+  url: string;
+  filename: string | null;
+}
+
 /** One opportunity, source-recorded fields (OpportunityOut). */
 export interface Opportunity {
   id: number;
@@ -56,12 +62,18 @@ export interface Opportunity {
   province: string | null;
   category: string | null;
   sector: string | null;
+  secondary_sector?: string | null;
+  sector_source?: string | null;
   department: string | null;
   procurement_type: string | null;
   content_hash: string;
   first_seen_at: string;
   last_seen_at: string;
   last_verified_at: string;
+  /** First few document links (API sends up to 3). Absent on old responses. */
+  documents?: DocumentPreview[];
+  /** Total documents on the tender, may exceed `documents.length`. */
+  document_count?: number;
 }
 
 /** One document attached to an opportunity (DocumentOut). */
@@ -69,6 +81,15 @@ export interface DocumentLink {
   id: number;
   url: string;
   filename: string | null;
+  /** "ok" or "failed: <reason>" once the collector read the file. */
+  extraction_status?: string | null;
+  /** "text" or "ocr" when extraction ran. */
+  extraction_method?: string | null;
+  page_count?: number | null;
+  ocr_pages?: number | null;
+  ocr_confidence?: number | null;
+  /** True when the collector holds a local copy the API can serve. */
+  stored?: boolean;
 }
 
 /** One recorded field change (UpdateOut). */
@@ -82,9 +103,19 @@ export interface FieldUpdate {
 }
 
 /** One opportunity plus documents and update history (OpportunityDetailOut). */
+export interface ExtractedField {
+  field_name: string;
+  value: string | null;
+  page: number | null;
+  source_sentence: string | null;
+  method: string;
+  confidence: number | null;
+}
+
 export interface OpportunityDetail extends Opportunity {
   documents: DocumentLink[];
   updates: FieldUpdate[];
+  extracted_fields?: ExtractedField[];
 }
 
 /** One page of opportunities (OpportunityPage). */

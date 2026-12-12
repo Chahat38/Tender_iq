@@ -30,6 +30,7 @@ import os
 import sqlite3
 import sys
 from pathlib import Path
+from typing import Any
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
@@ -52,7 +53,11 @@ from ai import run_analysis, run_matching  # noqa: E402
 from alerts import run as run_alerts  # noqa: E402
 from compliance import ComplianceError  # noqa: E402
 from dedup import run as run_dedup  # noqa: E402
-from documents import DOCUMENTS_DIR, download_documents  # noqa: E402
+from documents import (  # noqa: E402
+    DOCUMENTS_DIR,
+    download_documents,
+    resolve_document_path,
+)
 from ops import EXIT_COMPLIANCE, run_source  # noqa: E402
 from search import SearchIndex  # noqa: E402
 from storage import Storage, open_storage  # noqa: E402
@@ -103,6 +108,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "is set (default: no limit)",
     )
     parser.add_argument(
+        "--generic-detail",
+        action="store_true",
+        help="for adapters without a detail parser: fetch each listing's "
+        "own URL and read it for a description and document links "
+        "(opt-in; fills gaps only, obeys robots.txt and --enrich-limit)",
+    )
+    parser.add_argument(
         "--adapter",
         choices=sorted(ADAPTERS),
         default="ppra_epms",
@@ -146,8 +158,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--docs-limit",
         type=int,
-        default=50,
-        help="maximum documents to fetch per --documents run (default: 50)",
+        default=0,
+        help="maximum documents to fetch per --documents run "
+        "(default: 0 = every queued document; each run resumes where "
+        "the last stopped)",
+    )
+    parser.add_argument(
+        "--docs-recheck-missing",
+        action="store_true",
+        help="re-queue stored documents whose file is no longer on disk",
+    )
+    parser.add_argument(
+        "--docs-source",
+        metavar="NAME",
+        default=None,
+        help="only fetch queued documents from this source name",
+    )
+    parser.add_argument(
+        "--docs-ocr",
+        action="store_true",
+        help="OCR pages without a text layer (needs pdf2image, "
+        "pytesseract and tesseract-ocr + tesseract-ocr-urd)",
     )
     parser.add_argument(
         "--docs-dir",
@@ -157,8 +188,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--docs-retry-failed",
+        "--retry-failed",
+        dest="docs_retry_failed",
         action="store_true",
         help="re-queue documents whose previous fetch attempt failed",
+    )
+    parser.add_argument(
+        "--extract",
+        action="store_true",
+        help="extract reference number, closing date/time, bid security, "
+        "fee, funding, submission method and eligibility from stored "
+        "page text, then exit",
+    )
+    parser.add_argument(
+        "--extract-limit",
+        type=int,
+        default=0,
+        help="maximum documents to read per --extract run (default: 0 = all)",
+    )
+    parser.add_argument(
+        "--reclassify-sector",
+        action="store_true",
+        help="re-run the subject classifier over every stored opportunity "
+        "and exit (keeps user corrections)",
     )
     parser.add_argument(
         "--analyze-only",
@@ -209,17 +261,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     exclusive = {
         "--dedup-only": args.dedup_only,
         "--documents": args.documents,
+        "--extract": args.extract,
         "--analyze-only": args.analyze_only,
         "--match-user": args.match_user is not None,
         "--alerts-only": args.alerts_only,
         "--prune-only": args.prune_only,
         "--backfill-taxonomy": args.backfill_taxonomy,
+        "--reclassify-sector": args.reclassify_sector,
     }
     if sum(bool(value) for value in exclusive.values()) > 1:
         parser.error(
-            "--dedup-only, --documents, --analyze-only, --match-user, "
-            "--alerts-only, --prune-only and --backfill-taxonomy are "
-            "mutually exclusive"
+            "--dedup-only, --documents, --extract, --analyze-only, --match-user, "
+            "--alerts-only, --prune-only, --backfill-taxonomy and "
+            "--reclassify-sector are mutually exclusive"
         )
     if any(exclusive.values()) and (
         args.search is not None or args.rebuild_index
@@ -280,20 +334,52 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # ------------------- document pipeline (Stage 5) --------------------
+    if args.docs_recheck_missing:
+        try:
+            documents_root = Path(args.docs_dir or DOCUMENTS_DIR)
+            removed = storage.requeue_missing_document_files(
+                lambda relative: resolve_document_path(
+                    relative, documents_root
+                ).is_file()
+            )
+            print(
+                f"Re-queued {removed} document(s) whose stored file was missing."
+            )
+        finally:
+            if not args.documents:
+                storage.close()
+        if not args.documents:
+            return 0
+
     if args.documents:
         try:
+            ocr = None
+            if args.docs_ocr:
+                from documents import ocr_pdf_page
+
+                ocr = ocr_pdf_page
             report = download_documents(
                 storage,
                 documents_dir=args.docs_dir or DOCUMENTS_DIR,
                 limit=args.docs_limit,
                 retry_failed=args.docs_retry_failed,
+                ocr=ocr,
+                source_name=args.docs_source,
             )
             print(
                 "Documents: "
                 f"downloaded {report['downloaded']}, "
                 f"extracted {report['extracted']}, "
-                f"failed {report['failed']}"
+                f"OCR-read {report.get('ocr_documents', 0)}, "
+                f"extract failed {report.get('extract_failed', 0)}, "
+                f"fetch failed {report['failed']}"
             )
+            for name, counts in sorted(report.get("by_source", {}).items()):
+                print(
+                    f"  {name}: downloaded {counts['downloaded']}, "
+                    f"extracted {counts['extracted']}, "
+                    f"failed {counts['failed']}"
+                )
             return 0
         finally:
             storage.close()
@@ -353,6 +439,48 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             storage.close()
 
+    # ------------------- field extraction (standalone) -------------------
+    if args.extract:
+        try:
+            from extract import extract_from_document_row
+
+            documents = storage.list_documents_with_page_texts(args.extract_limit)
+            by_opportunity: dict[int, dict[str, Any]] = {}
+            for document in documents:
+                fields = extract_from_document_row(document)
+                if fields:
+                    by_opportunity.setdefault(
+                        int(document["opportunity_id"]), {}
+                    ).update(fields)
+            written = sum(
+                storage.replace_extracted_fields(opportunity_id, fields)
+                for opportunity_id, fields in by_opportunity.items()
+            )
+            print(
+                "Extract:  "
+                f"{len(by_opportunity)} tender(s), {written} field(s) "
+                f"from {len(documents)} document(s)."
+            )
+            return 0
+        finally:
+            storage.close()
+
+    # ---------------- sector reclassification (standalone) ---------------
+    if args.reclassify_sector:
+        try:
+            from taxonomy import reclassify as reclassify_sector
+
+            stats = reclassify_sector(storage)
+            print(
+                "Sectors:  "
+                f"updated {stats['updated']}, unchanged {stats['unchanged']}, "
+                f"Other {stats['other']}, user corrections kept "
+                f"{stats['user_kept']}."
+            )
+            return 0
+        finally:
+            storage.close()
+
     # ------------------ taxonomy backfill (standalone) ------------------
     if args.backfill_taxonomy:
         try:
@@ -401,6 +529,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.adapter,
                 enrich_details=args.enrich_details,
                 enrich_limit=args.enrich_limit,
+                generic_detail=args.generic_detail,
             )
         except ComplianceError as exc:
             # Loud, non-zero exit: a policy stop, not a transient error.
@@ -416,7 +545,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Updated:   {result.updated}")
         print(f"Unchanged: {unchanged}")
         print(f"Failed:    {result.failed}")
-        if args.enrich_details:
+        if args.enrich_details or args.generic_detail:
             print(f"Enriched:  {result.enriched}")
             print(f"Details failed: {result.detail_failures}")
         for error in result.errors:

@@ -198,7 +198,10 @@ const defaultBrowseParams = {
   sector: undefined,
   department: undefined,
   procurementType: undefined,
-  sort: "newest" as const,
+  buyer: undefined,
+  status: undefined,
+  exclude: undefined,
+  sort: "closing" as const,
   includeDuplicates: undefined,
   deadlineFrom: undefined,
   deadlineTo: undefined,
@@ -426,7 +429,7 @@ describe("App browse mode", () => {
     );
 
     const trigger = screen.getByLabelText("Filter by sources");
-    expect(trigger).toHaveTextContent("Sources");
+    expect(trigger).toHaveTextContent("All sources");
     fireEvent.click(trigger);
 
     const panel = screen.getByRole("group", { name: "Source options" });
@@ -468,7 +471,7 @@ describe("App browse mode", () => {
       ),
     );
     expect(screen.getByLabelText("Filter by sources")).toHaveTextContent(
-      "Sources",
+      "All sources",
     );
   });
 
@@ -605,6 +608,47 @@ describe("App browse mode", () => {
       ),
     );
     expect(screen.getByText("Showing 21–21 of 21")).toBeInTheDocument();
+  });
+});
+
+describe("App filter details", () => {
+  it("adds an exclude word as a chip and sends it to the API", async () => {
+    render(<App />);
+    await screen.findByText(
+      "Re-tender for Maintenance Store Items SZHL FY 2026-27",
+    );
+    const input = screen.getByLabelText("Words to exclude");
+    fireEvent.change(input, { target: { value: "tyres" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(
+      await screen.findByLabelText("Remove exclude word tyres"),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(mockedList).toHaveBeenLastCalledWith(
+        { ...defaultBrowseParams, exclude: ["tyres"] },
+        expect.anything(),
+      ),
+    );
+    fireEvent.click(screen.getByLabelText("Remove exclude word tyres"));
+    await waitFor(() =>
+      expect(mockedList).toHaveBeenLastCalledWith(
+        defaultBrowseParams,
+        expect.anything(),
+      ),
+    );
+  });
+
+  it("keeps the active filters in the URL (shareable view)", async () => {
+    render(<App />);
+    await screen.findByText(
+      "Re-tender for Maintenance Store Items SZHL FY 2026-27",
+    );
+    const city = screen.getByLabelText("Filter by city");
+    fireEvent.change(city, { target: { value: "kar" } });
+    fireEvent.click(await screen.findByRole("option", { name: "Karachi" }));
+    await waitFor(() =>
+      expect(window.location.hash).toContain("city=Karachi"),
+    );
   });
 });
 
@@ -789,5 +833,177 @@ describe("App notifications page", () => {
       await screen.findByText("Installation of solar panels at district court"),
     ).toBeInTheDocument();
     expect(mockedNotifications).toHaveBeenCalledWith(7, 20, expect.anything());
+  });
+});
+describe("App list rows show the source link and document links", () => {
+  it("shows both the tender page and one link per document", async () => {
+    mockedList.mockResolvedValue({
+      total: 2,
+      limit: 20,
+      offset: 0,
+      opportunities: [
+        makeOpportunity({
+          id: 1,
+          title: "Tender with two documents",
+          documents: [
+            { url: "https://example.gov.pk/docs/boq.pdf", filename: "boq.pdf" },
+            {
+              url: "https://example.gov.pk/docs/specs.pdf",
+              filename: "specs.pdf",
+            },
+          ],
+          document_count: 2,
+        }),
+        makeOpportunity({
+          id: 2,
+          title: "Tender with no documents",
+          documents: [],
+          document_count: 0,
+        }),
+      ],
+    });
+    render(<App />);
+
+    // Row 1: the source link is present and the documents sit beside it.
+    const rows = await screen.findAllByRole("row");
+    const withDocs = rows[1];
+    const sourceLink = within(withDocs).getByRole("link", {
+      name: /Tender page/,
+    });
+    expect(sourceLink).toHaveAttribute(
+      "href",
+      "https://epms.ppra.gov.pk/public/tenders/tender-details/TS0000015263E",
+    );
+    expect(sourceLink).toHaveAttribute("target", "_blank");
+    expect(sourceLink).toHaveAttribute("rel", "noreferrer");
+
+    const boq = within(withDocs).getByRole("link", { name: /boq\.pdf/ });
+    expect(boq).toHaveAttribute("href", "https://example.gov.pk/docs/boq.pdf");
+    expect(boq).toHaveAttribute("target", "_blank");
+    expect(boq).toHaveAttribute("rel", "noreferrer");
+    expect(
+      within(withDocs).getByRole("link", { name: /specs\.pdf/ }),
+    ).toHaveAttribute("href", "https://example.gov.pk/docs/specs.pdf");
+
+    // Row 2: no documents, so the source link is the only link.
+    const withoutDocs = rows[2];
+    expect(
+      within(withoutDocs).getByRole("link", { name: /Tender page/ }),
+    ).toHaveAttribute(
+      "href",
+      "https://epms.ppra.gov.pk/public/tenders/tender-details/TS0000015263E",
+    );
+    expect(within(withoutDocs).queryAllByRole("link")).toHaveLength(1);
+  });
+
+  it("keeps the row click off the source and document links", async () => {
+    mockedList.mockResolvedValue({
+      total: 1,
+      limit: 20,
+      offset: 0,
+      opportunities: [
+        makeOpportunity({
+          id: 7,
+          title: "Tender with one document",
+          documents: [
+            { url: "https://example.gov.pk/docs/boq.pdf", filename: "boq.pdf" },
+          ],
+          document_count: 1,
+        }),
+      ],
+    });
+    render(<App />);
+
+    const sourceLink = await screen.findByRole("link", {
+      name: /Tender page/,
+    });
+    const hashBefore = window.location.hash;
+    fireEvent.click(sourceLink);
+    fireEvent.click(screen.getByRole("link", { name: /boq\.pdf/ }));
+    // Neither click may bubble up to the row and open the detail view.
+    expect(window.location.hash).toBe(hashBefore);
+    expect(mockedGet).not.toHaveBeenCalled();
+  });
+
+  it("shows +N more when the API returned fewer documents than exist", async () => {
+    mockedGet.mockResolvedValue(detail);
+    mockedList.mockResolvedValue({
+      total: 1,
+      limit: 20,
+      offset: 0,
+      opportunities: [
+        makeOpportunity({
+          id: 2,
+          title: "Tender with five documents",
+          documents: [
+            { url: "https://example.gov.pk/docs/a.pdf", filename: "a.pdf" },
+            { url: "https://example.gov.pk/docs/b.pdf", filename: "b.pdf" },
+            { url: "https://example.gov.pk/docs/c.pdf", filename: "c.pdf" },
+          ],
+          document_count: 5,
+        }),
+      ],
+    });
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "+2 more" }));
+    expect(await screen.findByText("Documents (1)")).toBeInTheDocument();
+    expect(mockedGet).toHaveBeenCalledWith(2, expect.anything());
+  });
+});
+
+describe("App detail view source link and deadline", () => {
+  it("shows the tender page next to the documents", async () => {
+    mockedGet.mockResolvedValue(detail);
+    render(<App />);
+    fireEvent.click(
+      await screen.findByText(
+        "Supply of laboratory equipment for district hospital",
+      ),
+    );
+    expect(await screen.findByText("Documents (1)")).toBeInTheDocument();
+    const sourceLink = screen.getByRole("link", { name: /Tender page/ });
+    expect(sourceLink).toHaveAttribute(
+      "href",
+      "https://epms.ppra.gov.pk/public/tenders/tender-details/TS0000015263E",
+    );
+    expect(sourceLink).toHaveAttribute("target", "_blank");
+    expect(sourceLink).toHaveAttribute("rel", "noreferrer");
+    // The document link is a separate link, not a replacement.
+    expect(
+      screen.getByRole("link", { name: /tender\.pdf/ }),
+    ).toHaveAttribute("href", "https://epms.ppra.gov.pk/pdf?file=tender.pdf");
+  });
+
+  it("drops the industry correction row from the detail page", async () => {
+    mockedGet.mockResolvedValue(detail);
+    render(<App />);
+    fireEvent.click(
+      await screen.findByText(
+        "Supply of laboratory equipment for district hospital",
+      ),
+    );
+    expect(await screen.findByText("Documents (1)")).toBeInTheDocument();
+    expect(screen.queryByText(/Industry:/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Wrong industry/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: /Correct industry/i }))
+      .not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Report$/ })).not.toBeInTheDocument();
+  });
+
+  it("prints the same day count as the badge for a 1.4 day deadline", async () => {
+    const now = Date.now();
+    // 1 day 9.6 hours out: the badge says "2 days left", so the
+    // countdown text must say "2 days remaining" too.
+    const deadline = new Date(now + 1.4 * 24 * 60 * 60 * 1000).toISOString();
+    mockedGet.mockResolvedValue({ ...detail, deadline });
+    render(<App />);
+    fireEvent.click(
+      await screen.findByText(
+        "Supply of laboratory equipment for district hospital",
+      ),
+    );
+    expect(await screen.findByText("2 days left")).toBeInTheDocument();
+    expect(screen.getByText("2 days remaining")).toBeInTheDocument();
   });
 });

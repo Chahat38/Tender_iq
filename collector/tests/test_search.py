@@ -160,7 +160,9 @@ class TestQueryTranslation:
 
 
 class TestSearch:
-    def test_matches_multiple_fields(self, index, storage, source_id) -> None:
+    def test_matches_title_and_description_never_the_buyer(
+        self, index, storage, source_id
+    ) -> None:
         upsert(storage, source_id)
         upsert(
             storage,
@@ -170,9 +172,10 @@ class TestSearch:
             description="LED upgrades across the district.",
             external_id="124",
         )
-        by_org = index.search("punjab")
+        # "Punjab" appears only in the buyer name of row 123 (the Punjab
+        # Information Technology Board), so the keyword box must not find it.
+        assert index.search("punjab") == []
         by_desc = index.search("ventilators")
-        assert [r.external_id for r in by_org] == ["123"]
         assert [r.external_id for r in by_desc] == ["123"]
 
     def test_all_words_must_match(self, index, storage, source_id) -> None:

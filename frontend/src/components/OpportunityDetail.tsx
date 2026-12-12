@@ -1,10 +1,20 @@
 import { useEffect, useState } from "react";
-import { ApiError, getDuplicates, getOpportunity } from "../api";
+import {
+  ApiError,
+  documentFileUrl,
+  getDuplicates,
+  getOpportunity,
+} from "../api";
 import type {
+  DocumentLink,
   DuplicateLink,
   OpportunityDetail as OpportunityDetailData,
 } from "../types";
-import { daysUntil, formatDateTime } from "../utils/format";
+import {
+  cleanBuyerName,
+  daysUntil,
+  formatDateTime,
+} from "../utils/format";
 import { AiAssistPanel } from "./AiAssistPanel";
 import { StatusBadge } from "./StatusBadge";
 
@@ -32,6 +42,104 @@ function Field({
         {label}
       </dt>
       <dd className="mt-0.5 text-sm break-words text-slate-200">{shown}</dd>
+    </div>
+  );
+}
+
+/** Documents first: the tender's files matter more than its portal page. */
+function DocumentsPanel({
+  documents,
+  sourceUrl,
+}: {
+  documents: DocumentLink[];
+  sourceUrl: string | null;
+}) {
+  return (
+    <div className="mt-6 rounded-xl border border-slate-800 bg-slate-950/40 p-4">
+      <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">
+        Documents ({documents.length})
+      </h3>
+      {documents.length === 0 ? (
+        <div className="mt-2.5 space-y-2">
+          <p className="text-sm text-slate-400">
+            The source published no document for this tender.
+          </p>
+          {sourceUrl ? (
+            <a
+              href={sourceUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/40 px-3 py-2 text-sm font-medium text-sky-400 transition hover:border-sky-500/40 hover:bg-slate-900"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                className="h-4 w-4 shrink-0"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                <path d="M15 3h6v6" />
+                <path d="M10 14 21 3" />
+              </svg>
+              Open on source to view documents
+            </a>
+          ) : null}
+        </div>
+      ) : (
+        <ul className="mt-2.5 space-y-1.5">
+          {documents.map((document) => (
+            <li key={document.id} className="flex flex-wrap items-center gap-2">
+              <a
+                href={document.url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/40 px-3 py-2 text-sm break-all text-sky-400 transition hover:border-sky-500/40 hover:bg-slate-900"
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  className="h-4 w-4 shrink-0"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                  <path d="M14 2v6h6" />
+                </svg>
+                {document.filename ?? document.url}
+              </a>
+              {document.stored ? (
+                <a
+                  href={documentFileUrl(document.id)}
+                  download
+                  className="inline-flex min-h-11 items-center rounded-lg border border-emerald-700/60 px-3 py-2 text-xs font-semibold text-emerald-300 transition hover:border-emerald-600 hover:bg-emerald-900/20"
+                >
+                  Download PDF
+                </a>
+              ) : null}
+              {document.extraction_status ? (
+                <span className="ml-2 text-[11px] text-slate-500">
+                  {document.extraction_status === "ok"
+                    ? `${document.page_count ?? 0} page(s), read by ${
+                        document.extraction_method === "ocr" ? "OCR" : "text"
+                      }${
+                        document.ocr_confidence != null
+                          ? ` (${document.ocr_confidence}% confidence)`
+                          : ""
+                      }`
+                    : document.extraction_status}
+                </span>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
@@ -90,10 +198,8 @@ export function OpportunityDetail({ id, onBack }: OpportunityDetailProps) {
     remainingDays === null
       ? null
       : remainingDays === 0
-        ? "Closes today"
-        : remainingDays < 0
-          ? `Deadline passed ${-remainingDays} day${-remainingDays === 1 ? "" : "s"} ago`
-          : `${remainingDays} day${remainingDays === 1 ? "" : "s"} remaining`;
+        ? "Deadline passed"
+        : `${remainingDays} day${remainingDays === 1 ? "" : "s"} remaining`;
 
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
@@ -101,7 +207,7 @@ export function OpportunityDetail({ id, onBack }: OpportunityDetailProps) {
         <button
           type="button"
           onClick={onBack}
-          className="mb-4 inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-1.5 text-sm text-slate-300 transition hover:border-slate-600 hover:bg-slate-800"
+          className="mb-4 inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-1.5 text-sm text-slate-300 transition hover:border-slate-600 hover:bg-slate-800"
         >
           <svg
             viewBox="0 0 24 24"
@@ -122,7 +228,7 @@ export function OpportunityDetail({ id, onBack }: OpportunityDetailProps) {
           {detail.title ?? "(untitled)"}
         </h2>
         <p className="mt-1.5 text-sm text-slate-400">
-          {detail.organization ?? "—"} ·{" "}
+          {cleanBuyerName(detail.organization)} ·{" "}
           <span className="font-mono">{detail.external_id}</span>
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-3">
@@ -134,11 +240,13 @@ export function OpportunityDetail({ id, onBack }: OpportunityDetailProps) {
             href={detail.source_url}
             target="_blank"
             rel="noreferrer"
-            className="text-sm font-medium text-sky-400 transition hover:text-sky-300 hover:underline"
+            className="text-xs text-slate-500 underline decoration-slate-700 underline-offset-2 transition hover:text-slate-300"
           >
-            Open official source ↗
+            Tender page ↗
           </a>
         </div>
+
+        <DocumentsPanel documents={detail.documents} sourceUrl={detail.source_url} />
 
         <dl className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <Field label="Reference no." value={detail.reference_number} />
@@ -199,44 +307,33 @@ export function OpportunityDetail({ id, onBack }: OpportunityDetailProps) {
           </div>
         ) : null}
 
-        <div className="mt-6">
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-            Documents ({detail.documents.length})
-          </h3>
-          {detail.documents.length === 0 ? (
-            <p className="mt-2.5 text-sm text-slate-400">
-              No documents recorded.
-            </p>
-          ) : (
-            <ul className="mt-2.5 space-y-1.5">
-              {detail.documents.map((document) => (
-                <li key={document.id}>
-                  <a
-                    href={document.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/40 px-3 py-2 text-sm break-all text-sky-400 transition hover:border-sky-500/40 hover:bg-slate-900"
-                  >
-                    <svg
-                      viewBox="0 0 24 24"
-                      className="h-4 w-4 shrink-0"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                      <path d="M14 2v6h6" />
-                    </svg>
-                    {document.filename ?? document.url}
-                  </a>
-                </li>
+        {detail.extracted_fields && detail.extracted_fields.length > 0 ? (
+          <div className="mt-6">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+              Read from documents ({detail.extracted_fields.length})
+            </h3>
+            <dl className="mt-2.5 space-y-2">
+              {detail.extracted_fields.map((field) => (
+                <div
+                  key={field.field_name}
+                  className="rounded-lg border border-slate-800 bg-slate-950/40 p-3"
+                >
+                  <dt className="text-[11px] uppercase tracking-wide text-slate-500">
+                    {field.field_name.replace(/_/g, " ")}
+                  </dt>
+                  <dd className="mt-0.5 text-sm text-slate-200 break-words">
+                    {field.value}
+                  </dd>
+                  {field.source_sentence ? (
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      Page {field.page ?? "?"}: “{field.source_sentence}”
+                    </p>
+                  ) : null}
+                </div>
               ))}
-            </ul>
-          )}
-        </div>
+            </dl>
+          </div>
+        ) : null}
 
         <div className="mt-6">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">

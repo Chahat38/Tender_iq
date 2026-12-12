@@ -1,8 +1,9 @@
 /**
  * Typed read-only client for the TenderScout API (Stage 6/9 endpoints).
  *
- * Every function only performs GET requests; there are no write paths
- * in the UI, matching the API's read-only contract.
+ * The client is read-only except ``correctSector``: the product spec
+ * requires one user-submitted industry correction. Every other path is
+ * a GET.
  */
 
 import type {
@@ -76,6 +77,23 @@ async function requestJsonPost<T>(
   return (await response.json()) as T;
 }
 
+async function requestJsonPut<T>(
+  path: string,
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
+  const response = await fetch(`${API_BASE}${path}`, {
+    method: "PUT",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!response.ok) {
+    throw new ApiError(response.status, await extractDetail(response));
+  }
+  return (await response.json()) as T;
+}
+
 /** Best-effort extraction of FastAPI's {"detail": ...} error body. */
 async function extractDetail(response: Response): Promise<string> {
   try {
@@ -128,6 +146,12 @@ export interface ListParams {
   procurementType?: string;
   /** Keyword whose tenders a facet call should be scoped to. */
   q?: string;
+  /** Buyer typeahead: substring on the organisation name. */
+  buyer?: string;
+  /** open / closing (next 7 days) / closed. */
+  status?: "open" | "closing" | "closed";
+  /** Words to hide (comma-joined by this client); max 10. */
+  exclude?: string[];
   /** newest = insertion order; closing = soonest deadline first. */
   sort?: "newest" | "closing";
   /** Show every duplicate listing instead of one row per notice. */
@@ -155,6 +179,12 @@ function filtersQuery(params: ListParams): string {
     sector: params.sector,
     department: params.department,
     procurement_type: params.procurementType,
+    buyer: params.buyer,
+    status: params.status,
+    exclude:
+      params.exclude && params.exclude.length > 0
+        ? params.exclude.join(",")
+        : undefined,
     sort: params.sort,
     include_duplicates: params.includeDuplicates,
     deadline_before: params.deadlineBefore,
@@ -265,6 +295,75 @@ export function listSectors(signal?: AbortSignal): Promise<string[]> {
   return requestJson<string[]>("/sectors", signal);
 }
 
+/** URL of the stored copy of a document (only when `stored` is true). */
+export function documentFileUrl(id: number): string {
+  return `${API_BASE}/documents/${id}/file`;
+}
+
+/** Result of a "wrong industry" correction (POST). */
+export interface SectorCorrection {
+  opportunity_id: number;
+  old_sector: string | null;
+  sector: string;
+  sector_source: string;
+}
+
+/**
+ * Anonymous device id, created on first use. The app has no sign-in yet,
+ * so the correction row records which device submitted it.
+ */
+function deviceUserId(): string {
+  const key = "tenderscout_user_id";
+  const existing = localStorage.getItem(key);
+  if (existing) {
+    return existing;
+  }
+  const uuid =
+    typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const id = `device-${uuid}`;
+  localStorage.setItem(key, id);
+  return id;
+}
+
+/** Saved filters returned by GET/PUT /profiles/{id}/preferences. */
+export interface SavedPreferences {
+  user_id: string;
+  sectors: string[];
+  source_ids: number[];
+  buyers: string[];
+  updated_at: string | null;
+}
+
+/**
+ * Save the browse filters that the alert worker must also apply.
+ * An empty list clears that preference; it does not mean "match nothing".
+ */
+export function savePreferences(input: {
+  sectors: string[];
+  source_ids: number[];
+  buyers: string[];
+}): Promise<SavedPreferences> {
+  return requestJsonPut<SavedPreferences>(
+    `/profiles/${deviceUserId()}/preferences`,
+    input,
+  );
+}
+
+/** Report a wrong industry for one tender; applies at once. */
+export function correctSector(
+  id: number,
+  sector: string,
+  signal?: AbortSignal,
+): Promise<SectorCorrection> {
+  return requestJsonPost<SectorCorrection>(
+    `/opportunities/${id}/sector-correction`,
+    { user_id: deviceUserId(), sector },
+    signal,
+  );
+}
+
 /** Distinct stored departments (department filter facet). */
 export function listDepartments(signal?: AbortSignal): Promise<string[]> {
   return requestJson<string[]>("/departments", signal);
@@ -303,6 +402,12 @@ export function getFacets(
     sector: params.sector,
     department: params.department,
     procurement_type: params.procurementType,
+    buyer: params.buyer,
+    status: params.status,
+    exclude:
+      params.exclude && params.exclude.length > 0
+        ? params.exclude.join(",")
+        : undefined,
     q: params.q,
     deadline_from: params.deadlineFrom,
     deadline_to: params.deadlineTo,

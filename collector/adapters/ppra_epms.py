@@ -81,6 +81,31 @@ def _clean(value: object) -> str | None:
     return text or None
 
 
+def _description_from_detail(soup: BeautifulSoup) -> str | None:
+    """Return the detail page's Description text, or None.
+
+    Markup verified on a live page (tender ``TS0000082163E``)::
+
+        <div class="p-4">
+            <h6 class="fw-semibold text-muted mb-3">Description</h6>
+            <div class="bg-light p-3 rounded">text</div>
+        </div>
+
+    The site renders the whole block only when the tender has a
+    description, so an absent or empty block yields None. The text is
+    read, never inferred.
+    """
+    for heading in soup.find_all("h6"):
+        if heading.get_text(" ", strip=True).lower() != "description":
+            continue
+        container = heading.find_parent("div", class_="p-4") or heading.parent
+        value_el = container.select_one("div.bg-light") if container else None
+        if value_el is None:
+            return None
+        return _clean(value_el.get_text(" ", strip=True))
+    return None
+
+
 def _parse_pakistan_datetime(text: str | None) -> datetime | None:
     """Parse a site date string into an Asia/Karachi datetime, or None.
 
@@ -501,9 +526,14 @@ class PPRAEpmsAdapter(SourceAdapter):
 
         Detail pages expose more labeled fields than the listing, so
         this fills ``procurement_type``, ``location`` (city),
-        ``reference_number`` and ``document_urls`` in addition to the
+        ``reference_number``, ``description`` (the page's own
+        Description block) and ``document_urls`` in addition to the
         listing-level fields. Labels are matched by the site's own
-        ``detail-label`` texts; missing labels stay None.
+        ``detail-label`` texts; a missing label stays None.
+
+        :func:`~base.SourceAdapter.merge_listing_with_detail` fills gaps
+        only, so a non-empty listing snippet is never replaced by this
+        description.
         """
         soup = BeautifulSoup(raw.raw_html or "", "lxml")
         values: dict[str, str] = {}
@@ -526,7 +556,7 @@ class PPRAEpmsAdapter(SourceAdapter):
         return NormalizedOpportunity(
             title=title,
             organization=_clean(values.get("organization name")),
-            description=None,
+            description=_description_from_detail(soup),
             source_url=raw.url,
             source_name=self.source_name,
             published_at=_parse_pakistan_datetime(values.get("advertisement date")),

@@ -1,0 +1,8 @@
+{
+  "adapter": "ppra_epms",
+  "status": "timeout",
+  "errors": [
+    "per-source timeout after 0s; worker process terminated"
+  ],
+  "exitcode": 1
+}

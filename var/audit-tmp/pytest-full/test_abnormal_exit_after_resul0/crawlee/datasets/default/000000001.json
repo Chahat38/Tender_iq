@@ -1,0 +1,19 @@
+{
+  "adapter": "ppra_epms",
+  "source": "PPRA EPMS",
+  "status": "ok",
+  "found": 1,
+  "created": 1,
+  "updated": 0,
+  "unchanged": 0,
+  "failed": 0,
+  "enriched": 0,
+  "detail_failures": 0,
+  "errors": [],
+  "alert": false,
+  "exitcode": 9,
+  "shutdown": "abnormal",
+  "warnings": [
+    "worker exited abnormally after sending its result (exit code 9)"
+  ]
+}

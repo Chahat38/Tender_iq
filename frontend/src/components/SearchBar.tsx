@@ -161,7 +161,7 @@ export function SearchBar({
             setOpen(false);
             setHighlight(-1);
           }}
-          placeholder="Search tenders, organizations, keywords…"
+          placeholder="Search tenders, items or ref no."
           aria-label="Search tenders"
           role="combobox"
           aria-expanded={showList}

@@ -1,0 +1,7 @@
+{
+  "adapter": "fake",
+  "status": "refused",
+  "errors": [
+    "REFUSING TO CRAWL 'Fake Source' - compliance gate failed:\n  * terms of use not verified (terms_checked=false)\nFix the source row (see scripts/compliance_check.py) or the registry entry in collector/registry.py; never bypass this gate."
+  ]
+}

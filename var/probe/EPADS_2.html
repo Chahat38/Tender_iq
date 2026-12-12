@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+
+<html lang="en">
+
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0" />
+    <title>Procurement Details | e-Pak Acquisition and Disposal System (EPADS)</title>
+    <meta name="description" content="Public Procurement Regulatory Authority" />
+    <meta name="keywords" content="disposal, auction, government assets, PPRA, Pakistan">
+    <meta name="robots" content="index, no-follow">
+    <meta name="author" content="Public Procurement Regulatory Authority">
+    <link rel="canonical" href="/">
+    <!-- Canonical SEO -->
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="website">
+    <meta property="og:title" content="Procurement Details | e-Pak Acquisition and Disposal System (EPADS)">
+    <meta property="og:description" content="Public Procurement Regulatory Authority">
+    <meta property="og:url" content="https://epads.gov.pk/">
+    <meta property="og:site_name" content="Public Procurement Regulatory Authority">
+    <!-- Image -->
+    <meta property="og:image" content="/assets/img/ppra-slo.jpg">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
+    <meta property="og:image:alt" content="Public Procurement Regulatory Authority">
+
+    <!-- Favicon -->
+    <link rel="icon" type="image/x-icon" href="https://vendors.epads.gov.pk/resources/system/system-settings/favicon-1.webp" />
+
+    <!-- Icons -->
+    <link rel="stylesheet" href="/assets/fonts/remixicon/remixicon.css" />
+
+    <!-- Menu waves for no-customizer fix -->
+    <link rel="stylesheet" href="/assets/libs/node-waves/node-waves.css" />
+
+    <!-- Core CSS -->
+    <link rel="stylesheet" href="/assets/css/core.css" />
+    <link rel="stylesheet" href="/assets/css/theme-semi-dark.css" />
+
+    <!-- Vendors CSS -->
+    <link rel="stylesheet" href="/assets/libs/select2/select2.css" />
+    <link rel="stylesheet" href="/assets/libs/sweetalert2/sweetalert2.css" />
+
+    <!-- Fancy Box  -->
+    <link rel="stylesheet" href="/assets/libs/fancy-box/fancybox.css" />
+    <!-- Fancy Box  -->
+
+    <!-- Helpers -->
+    <script src="/assets/js/helpers.js"></script>
+    <script src="/assets/js/config.js"></script>
+
+    <!-- Page CSS -->
+    <link rel="stylesheet" href="/assets/css/custom.css" />
+    <link rel="stylesheet" href="/assets/css/pdf.css" />
+
+</head>
+
+<body class="light-style bg-body">
+
+    <!-- Layout wrapper -->
+    <div class="layout-wrapper  layout-content-navbar  ">
+
+        <div class="layout-container">
+
+            <!-- Layout container -->
+            <div class="layout-page">
+
+                <!-- Content wrapper -->
+                <div class="content-wrapper">
+
+                    <!-- Content -->
+                    <div class="container flex-grow-1 container-p-y pt-0 container-768-full">
+
+                        <div class="position-sticky top-0 start-0 end-0 z-3 mt-3">
+
+    <div class="px-sm-5 px-2 py-2 bg-white shadow rounded-3 w-100 d-flex align-items-center justify-content-between flex-wrap my-3 gap-2">
+        <div class="landing-logo mx-auto ms-md-0 mb-2 mb-md-0 text-center" style="max-width: 165px">
+            <a href="/">
+                <img src="https://vendors.epads.gov.pk//resources/system/system-settings/logo-023.webp"
+                    alt="E-Pak Acquisition &#38; Disposal System (EPADS)" class="img-fluid">
+            </a>
+        </div>
+        <div class="mx-auto me-md-0 gap-2 flex-wrap d-flex justify-content-start">
+
+            <!-- JURISDICTION -->
+            <button
+                type="button"
+                class="ppra-jurisdiction ppra-jurisdiction--light d-inline-flex align-items-center rounded-pill text-nowrap"
+                data-bs-toggle="modal"
+                data-bs-target="#jurisdictionModal"
+                aria-label="Choose your jurisdiction. Current: Federal">
+                <span class="ppra-jurisdiction__icon d-inline-flex align-items-center justify-content-center rounded-circle">
+                    <i class="ri-map-pin-2-fill"></i>
+                </span>
+                <span class="ppra-jurisdiction__label d-none d-xl-inline">Choose Your Jurisdiction</span>
+                <span class="ppra-jurisdiction__divider d-none d-xl-inline"></span>
+                <span class="ppra-jurisdiction__value d-inline-flex align-items-center fw-semibold">
+                    <span class="ppra-jurisdiction__dot rounded-circle"></span>
+                    Federal                </span>
+                <i class="ri-arrow-down-s-line ppra-jurisdiction__chevron"></i>
+            </button>
+
+            <!-- Login as a Vendor -->
+            <a href="https://vendors.epads.gov.pk/login" class="btn bg-menu-theme btn-sm text-white">
+                <i class="ri-login-box-line me-1"></i>
+                Login as Vendor
+            </a>
+
+            <!-- Login as a PA -->
+            <a href="https://pa.epads.gov.pk/" class="btn btn-primary btn-sm">
+                <i class="ri-user-add-line me-1"></i>
+                <span class="d-none d-md-inline">Login as Procuring Agency</span>
+                <span class="d-inline d-md-none">Login as PA</span>
+            </a>
+        </div>
+    </div>
+</div>
+<div class="modal fade" id="jurisdictionModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-xl modal-simple modal-dialog-centered">
+        <div class="modal-content p-0">
+            <div class="modal-header d-block">
+                <!-- <span class="ppraJur-eyebrow d-block">Switch jurisdiction</span> -->
+                <h5 class="modal-title mb-0">Choose Your Jurisdiction</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+
+            <div class="modal-body">
+                <div class="vendors-grid d-grid gap-4">
+                                            <a href="?jurisdiction=federal" class="vendors-card position-relative overflow-hidden bg-black rounded-4 vendors-card--main">
+                            <img class="position-absolute top-0 start-0 end-0 top-0 bottom-0 w-100 h-100 object-fit-cover z-n1" src="https://vendors.epads.gov.pk//resources/system/system-settings/faisal-masjid.webp" alt="">
+                            <div class="position-absolute bottom-0 start-0 end-0 p-3 text-white">
+                                                                    <span class="badge bg-primary rounded-pill mb-3">Active</span>
+                                                                <h5 class="mb-0 h6 text-white mb-0 fw-semibold">Federal Public Procurement Regulatory Authority (PPRA)</h5>
+                            </div>
+                        </a>
+
+
+                                            <a href="?jurisdiction=sindh" class="vendors-card position-relative overflow-hidden bg-black rounded-4 ">
+                            <img class="position-absolute top-0 start-0 end-0 top-0 bottom-0 w-100 h-100 object-fit-cover z-n1" src="https://vendors.epads.gov.pk//resources/system/system-settings/sindh.webp" alt="">
+                            <div class="position-absolute bottom-0 start-0 end-0 p-3 text-white">
+                                                                <h5 class="mb-0 h6 text-white mb-0 fw-semibold">Sindh Public Procurement Regulatory Authority (SPPRA)</h5>
+                            </div>
+                        </a>
+
+
+                                            <a href="?jurisdiction=kp" class="vendors-card position-relative overflow-hidden bg-black rounded-4 ">
+                            <img class="position-absolute top-0 start-0 end-0 top-0 bottom-0 w-100 h-100 object-fit-cover z-n1" src="https://vendors.epads.gov.pk//resources/system/system-settings/bab-e-khyber.webp" alt="">
+                            <div class="position-absolute bottom-0 start-0 end-0 p-3 text-white">
+                                                                <h5 class="mb-0 h6 text-white mb-0 fw-semibold">Khyber Pakhtunkhwa Public Procurement Regulatory Authority (KPPRA)</h5>
+                            </div>
+                        </a>
+
+
+                                            <a href="?jurisdiction=gb" class="vendors-card position-relative overflow-hidden bg-black rounded-4 ">
+                            <img class="position-absolute top-0 start-0 end-0 top-0 bottom-0 w-100 h-100 object-fit-cover z-n1" src="https://vendors.epads.gov.pk//resources/system/system-settings/bab-e-gilgit.webp" alt="">
+                            <div class="position-absolute bottom-0 start-0 end-0 p-3 text-white">
+                                                                <h5 class="mb-0 h6 text-white mb-0 fw-semibold">Public Procurement Regulatory Authority, Gilgit Baltistan (GBPPRA)</h5>
+                            </div>
+                        </a>
+
+
+                                            <a href="?jurisdiction=ajk" class="vendors-card position-relative overflow-hidden bg-black rounded-4 ">
+                            <img class="position-absolute top-0 start-0 end-0 top-0 bottom-0 w-100 h-100 object-fit-cover z-n1" src="https://vendors.epads.gov.pk//resources/system/system-settings/muzaffarabad-neelum-river.webp" alt="">
+                            <div class="position-absolute bottom-0 start-0 end-0 p-3 text-white">
+                                                                <h5 class="mb-0 h6 text-white mb-0 fw-semibold">Azad Jammu &amp; Kashmir Public Procurement Regulatory Authority (AJKPPRA)</h5>
+                            </div>
+                        </a>
+
+
+                    
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+                        
+                            
+                            
+                                <div class="d-flex flex-wrap align-items-center justify-content-between container-fluid py-3 bg-card my-4 px-sm-5 px-2">
+                                    <h4 class="mb-0 fs-5 fw-medium position-relative d-inline-flex align-items-center">
+                                        <i class="ri-list-check-2 me-2 text-primary"></i>
+                                        DCP02- PROCUREMENT OF CONSUMABLE ITEM ...
+                                                                                    <i class="ri-information-line ms-2 text-" role="button" data-bs-toggle="tooltip" data-bs-placement="top" data-bs-custom-class="tooltip-primary" title="DCP02- PROCUREMENT OF CONSUMABLE ITEM FP-3682 (REQ-1126-3-00007)">
+                                            </i>
+                                                                            </h4>
+                                    <a class="btn btn-sm btn-label-danger d-flex align-items-center" href="https://epads.gov.pk/">
+                                        <i class="ri-arrow-left-double-line"></i><span class="d-inline-block"> Go Back</span>
+                                    </a>
+                                </div>
+
+                                <div class="card p-2 border shadow-none bg-body rounded-3">
+                                    <!-- Procurement Detail Tabs -->
+                                    <div class="d-flex justify-content-between align-items-center gap-2 mb-4">
+                                        <div class="nav-align-top flex-grow-1 overflow-hidden">
+                                            <ul class="nav nav-tabs" role="tablist">
+
+                                                <!-- Bidding Document -->
+                                                <li class="nav-item">
+                                                    <button type="button" class="nav-link active" role="tab"
+                                                        data-bs-toggle="tab" data-bs-target="#sbd">
+                                                        <i class="ri-book-open-line me-1"></i>Bidding Document
+                                                    </button>
+                                                </li>
+
+                                                <!-- GR Committee -->
+                                                <!-- <li class="nav-item">
+                                                    <button type="button" class="nav-link" role="tab"
+                                                        data-bs-toggle="tab" data-bs-target="#grc">
+                                                        <i class="ri-group-line me-1"></i>GR Committee
+                                                    </button>
+                                                </li> -->
+
+                                                <!-- Procurement Committee -->
+                                                <!-- <li class="nav-item">
+                                                    <button type="button" class="nav-link" role="tab"
+                                                        data-bs-toggle="tab" data-bs-target="#procurement">
+                                                        <i class="ri-group-line me-1"></i>Procurement Committee
+                                                    </button>
+                                                </li> -->
+
+                                                <!-- Clarification -->
+                                                 <!-- <li class="nav-item">
+                                                    <button type="button" class="nav-link" role="tab"
+                                                        data-bs-toggle="tab" data-bs-target="#clarification-tab">
+                                                        <i class="ri-feedback-line me-1"></i>Clarification
+                                                    </button>
+                                                </li> -->
+
+                                                <!-- Corrigendum -->
+                                                <!-- <li class="nav-item">
+                                                    <button type="button" class="nav-link" role="tab"
+                                                        data-bs-toggle="tab" data-bs-target="#corrigendum-tab">
+                                                        <i class="ri-file-marked-line me-1"></i>Corrigendum
+                                                    </button>
+                                                </li> -->
+
+                                                <!-- Evaluation Report -->
+                                                
+                                            </ul>
+                                        </div>
+                                    </div>
+
+                                    <!-- Tabs Content -->
+                                    <div class="tab-content p-0">
+                                        <div class="tab-pane fade show active" id="sbd" role="tabpanel">
+                                            <div class="card shadow-none mb-2">
+                                                <div class="card-header py-3 bg-menu-theme d-flex justify-content-between flex-wrap align-items-center gap-2">
+                                                    <h5 class="mb-0 text-white">Procurement Details</h5>
+                                                    <div class="d-flex gap-2 flex-wrap">
+                                                        <div class="d-flex gap-2 justify-content-end flex-wrap ">
+                                                            <div class="text-end flex-grow-1 flex-md-grow-0 ">
+                                                                                                                                                                                                            <div class="d-flex align-items-center gap-2 flex-nowrap">
+                                                                            <!-- Views Badge -->
+                                                                            <div class="cursor-auto btn btn-sm bg-label-success-custom d-flex align-items-center gap-2">
+                                                                                <i class="ri-eye-fill"></i>
+                                                                                <span class="fw-medium fs-13 vc-badge-label text-white fw-medium">Total Views   </span>
+                                                                                <span class="vc-badge-count text-white fw-semibold fs-13">104</span>
+                                                                            </div>
+
+                                                                            <!-- Button -->
+                                                                            <a href="https://vendors.epads.gov.pk/federal/procurements/view/233733/" target="_blank" class="btn btn-sm btn-primary waves-effect waves-light"><i class="ri-arrow-right-double-line d-none d-md-inline"></i>
+                                                                                <span class="d-none d-md-inline">Participate in Procurement</span>
+                                                                                <span class="d-inline d-md-none">Apply</span>
+                                                                            </a>
+                                                                        </div>
+                                                                                                                                                                                                </div>
+                                                        </div>
+                                                    </div>
+                                                </div>
+
+                                                <!-- Under Corrigendum Flag -->
+                                                
+                                                                                                    <div class="card-body pt-2 px-1 px-sm-3 web-iframe-wrapper">
+                                                        <div class="sidebar-overlay z-2" id="sidebarOverlay"></div>
+                                                        <div class="mb-4 ">
+                                                            <iframe class="iframe-content" src="https://pa.epads.gov.pk/procurement/goods/224366/sbd" allowfullscreen scrolling="no"></iframe>
+                                                        </div>
+                                                    </div>
+                                                
+                                            </div>
+                                        </div>
+
+                                        <!-- GRC Committee Tab -->
+                                        <div class="tab-pane fade" id="grc" role="tabpanel">
+                                                                                    </div>
+
+                                        <!-- Procurement Committee Tab -->
+                                        <div class="tab-pane fade" id="procurement" role="tabpanel">
+                                            <div class="card shadow-none rounded-3 mb-2">
+                                                <div class="card-header bg-menu-theme py-3">
+                                                    <h6 class="text-white mb-0">Procurement Committee Details</h6>
+                                                </div>
+                                                <div class="card-body p-5">
+                                                                                                    </div>
+                                            </div>
+                                        </div>
+
+                                        
+                                            <div class="tab-pane fade" id="clarification-tab" role="tabpanel">
+                                                                                            </div>
+
+                                            <div class="tab-pane fade" id="corrigendum-tab" role="tabpanel">
+                                                                                            </div>
+
+                                        
+                                        <!-- Evaluation Report Tab -->
+                                        
+                                    </div>
+                                </div>
+
+                            
+                        
+                    </div>
+
+                    <!-- Procurement Timer -->
+                                            <div class="bidding-counter position-sticky bottom-0 left-0 w-100 d-flex justify-content-center mb-0 align-items-center py-3 shadow-sm bg-card flex-wrap gap-2 gap-sm-0 z-5">
+                            <p id="countdown-label" class="mb-0 fs-medium me-3">
+                                <span class="fw-medium fs-6">⏳ Time Left for Bid Submission Deadline</span>
+                            </p>
+                            <div class="counter-boxes d-flex align-items-center justify-content-end gap-1">
+
+                                <div class="counter-items text-center py-1 bg-card bg-label-warning-custom w-px-75 rounded-2">
+                                    <h5 class="mb-0 fs-5 fw-bold text-danger lh-xs" id="daysBox">00</h5>
+                                    <span class="fs-tiny text-uppercase fw-semibold text-danger">Days</span>
+                                </div>
+                                <div class="counter-items text-center py-1 bg-card bg-label-warning-custom w-px-75 rounded-2">
+                                    <h5 class="mb-0 fs-5 fw-bold text-danger lh-xs" id="hoursBox">00</h5>
+                                    <span class="fs-tiny text-uppercase fw-semibold text-danger">Hours</span>
+                                </div>
+                                <div class="counter-items text-center py-1 bg-card bg-label-warning-custom w-px-75 rounded-2">
+                                    <h5 class="mb-0 fs-5 fw-bold text-danger lh-xs" id="minutesBox">00</h5>
+                                    <span class="fs-tiny text-uppercase fw-semibold text-danger">Minutes</span>
+                                </div>
+                                <div class="counter-items text-center py-1 bg-card bg-label-warning-custom w-px-75 rounded-2">
+                                    <h5 class="mb-0 fs-5 fw-bold text-danger lh-xs" id="secondsBox">00</h5>
+                                    <span class="fs-tiny text-uppercase fw-semibold text-danger">Seconds</span>
+                                </div>
+                            </div>
+                        </div>
+                    
+                    <div class="content-backdrop fade"></div>
+
+                      
+  <!-- Footer -->
+
+
+  <footer class="footer mt-5 bg-custom-dark text-white d-none ">
+      <div class="container-fluid px-3 px-md-5 py-4">
+          <div class="row align-items-center gy-3">
+              <div class="col-12 col-md-8 text-center text-md-start">
+                  <span class="d-inline-block">
+                      Powered by <a href="https://ppra.gov.pk/" target="_blank" class="mx-1"> Federal Public Procurement Regulatory Authority</a> &copy;2026                  </span>
+              </div>
+              <div class="col-12 col-md-4 text-center text-md-end">
+                  <a href="/terms-and-conditions" target="_blank" class="text-decoration-none fs-14 text-white">Terms &amp; Conditions</a>
+              </div>
+          </div>
+      </div>
+  </footer>
+
+  <footer class="footer bg-black py-4">
+      <div class="container-fluid">
+          <div class="d-flex align-items-center justify-content-between flex-wrap gap-2">
+              <span class="mb-0 text-white">Powered by <a class="text-decoration-underline" href="https://ppra.gov.pk/" target="_blank">Federal Public Procurement Regulatory Authority</a> &copy;2026 </span>
+              <a href="/terms-and-conditions" target="_blank" class="text-decoration-none fs-14 text-white">Terms &amp; Conditions</a>
+          </div>
+      </div>
+  </footer>
+
+
+
+
+
+  <!-- / Footer -->
+
+  <a href="javascript:void(0)" id="backToTop" class="back-to-top" style="display:none;">
+      <svg class="svg replaced-svg" viewBox="0 0 24 24">
+          <title>Back to top</title>
+          <path d="M18.71,11.71a1,1,0,0,1-1.42,0L13,7.41V19a1,1,0,0,1-2,0V7.41l-4.29,4.3a1,1,0,0,1-1.42-1.42l6-6a1,1,0,0,1,1.42,0l6,6A1,1,0,0,1,18.71,11.71Z"></path>
+          <title>undefined</title>
+      </svg>
+  </a>
+
+  
+        <!-- Google tag (gtag.js) -->
+      <script async defer src="https://www.googletagmanager.com/gtag/js?id=G-S89QYQH52K"></script>
+      <script async defer>
+          window.dataLayer = window.dataLayer || [];
+
+          function gtag() {
+              dataLayer.push(arguments);
+          }
+          gtag('js', new Date());
+
+          gtag('config', 'G-S89QYQH52K');
+      </script>
+
+  
+                </div>
+            </div>
+            <div id="QR" class="d-none"></div>
+        </div>
+
+        <!-- Specs Modal -->
+        <div class="modal fade" id="specsModal" tabindex="-1" aria-hidden="true">
+            <div class="modal-dialog modal-xl modal-simple">
+                <div class="modal-content p-0  exportBox" id="pdfSpecs" data-title="Items Specs - 233733">
+                    <div class="modal-header justify-content-between align-items-start pe-12 mb-5 flex-wrap gap-1">
+                        <div class="d-flex flex-column">
+                            <h5 class="modal-title">Technical Specification</h5>
+                            <h6 class="item-modal-title mb-0 text-danger fs-14"></h6>
+                        </div>
+                        <button class="pdfDownload btn-primary btn btn-xs rounded-2 d-none" data-html2canvas-ignore="true" type="button" data-selector="#pdfSpecs"><i class="ri-file-pdf-2-line me-1"></i> Download PDF</button>
+                        <button type="button" class="btn-close" data-html2canvas-ignore="true" data-bs-dismiss="modal" aria-label="Close"></button>
+                    </div>
+                    <div class="modal-body" id="modalBody">
+                        <div class="container px-0" id="modalInnerContent">
+                            <div id="table-container" class="table-responsive text-nowrap overflow-auto" style="max-height: 60vh;"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Specs Modal -->
+        <div class="modal fade" id="contractTypeModal" tabindex="-1" aria-hidden="true">
+            <div class="modal-dialog modal-xl modal-simple">
+                <div class="modal-content p-0  exportBox" id="pdfContType" data-title="Items Specs - 233733">
+                    <div class="modal-header justify-content-between align-items-start pe-12 mb-5 flex-wrap gap-1">
+                        <div class="d-flex flex-column">
+                            <h5 class="modal-title">Contact Type</h5>
+                            <h6 class="item-modal-title mb-0 text-danger fs-14"></h6>
+                        </div>
+                        <button class="pdfDownload btn-primary btn btn-xs rounded-2 d-none" data-html2canvas-ignore="true" type="button" data-selector="#pdfContType"><i class="ri-file-pdf-2-line me-1"></i> Download PDF</button>
+                        <button type="button" class="btn-close" data-html2canvas-ignore="true" data-bs-dismiss="modal" aria-label="Close"></button>
+                    </div>
+                    <div class="modal-body" id="modalBody">
+                        <div class="container px-0" id="modalInnerContent">
+                            <div id="table-container" class="table-responsive text-nowrap overflow-auto" style="max-height: 60vh;"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Overlay -->
+        <div class="layout-overlay layout-menu-toggle"></div>
+
+        <!-- Drag Target Area To SlideIn Menu On Small Screens -->
+        <div class="drag-target"></div>
+    </div>
+
+    <!-- build:js assets/vendor/js/core.js -->
+    <script src="/assets/libs/jquery/jquery.js"></script>
+    <script defer src="/assets/libs/popper/popper.js"></script>
+    <script defer src="/assets/libs/jquery-ui/jquery-ui.min.js"></script>
+    <script defer src="/assets/js/bootstrap.js"></script>
+    <script defer src="/assets/libs/node-waves/node-waves.js"></script>
+    <script defer src="/assets/libs/select2/select2.js"></script>
+    <script defer src="/assets/libs/flatpickr/flatpickr.js"></script>
+    <script defer src="/assets/libs/sweetalert2/sweetalert2.js"></script>
+    <script defer src="/assets/libs/smooth-scroll/smooth-scroll.js"></script>
+
+    <!-- pdf js  -->
+    <script src="/assets/libs/jspdf/jspdf.umd.min.js"></script>
+    <script src="/assets/libs/jspdf/html2canvas.min.js"></script>
+    <script src="/assets/libs/jspdf/html2pdf.min.js"></script>
+    <script src="/assets/libs/QR/qrcode.min.js"></script>
+    <!-- pdf js  -->
+
+    <!-- Fancy box  -->
+    <script src="/assets/libs/fancy-box/fancybox.umd.js"></script>
+    <!-- Fancy box  -->
+
+    <script src="/assets/js/menu.js"></script>
+    <script src="/assets/js/main.js"></script>
+
+    <!-- Main JS -->
+    <script src="/assets/js/function.js"></script>
+    <script src="/assets/js/svg.js"></script>
+
+    <!-- Share it  -->
+    <script type='text/javascript' src='https://platform-api.sharethis.com/js/sharethis.js#property=694b9739d809f7fa2e8e8a9f&product=sop' async='async'></script>
+
+    <script src="/assets/js/xlsx.full.min.js"></script>
+    <script src="/assets/js/custom.js"></script>
+
+    <!-- procurement details  -->
+    <script src="/assets/js/procurement.js"></script>
+
+    <script>
+        $(document).ready(function() {
+
+            var qrcode = new QRCode(document.getElementById("QR"), {
+                text: '"https://epads.gov.pk/opportunities/federal/procurements/233733"',
+                width: 60,
+                height: 60,
+                colorDark: "#000000",
+                colorLight: "#ffffff",
+                correctLevel: QRCode.CorrectLevel.H
+            });
+
+            let qrCheck = setInterval(function() {
+                if ($('#QR').find('img').attr('src').length > 0) {
+                    clearInterval(qrCheck);
+                    {
+                        $("button.pdfDownload").removeClass('d-none');
+                    }
+                }
+            }, 100);
+
+                        showBiddingTimer("1798005600", "0");
+        });
+    </script>
+
+</body>
+
+</html>

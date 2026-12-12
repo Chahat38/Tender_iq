@@ -189,3 +189,76 @@ class TestChromeLocator:
         monkeypatch.setattr(mod.Path, "is_file", lambda self: False)
         with pytest.raises(RuntimeError, match="no Chrome binary"):
             mod.chrome_fetch_fallback("https://example.test/x")
+
+
+class TestChromeFallbackOutput:
+    """No usable DOM is a failed fetch, never an empty page.
+
+    ``subprocess.run`` leaves ``stdout`` as ``None`` when its reader
+    thread dies (a locale decode error did this on Windows). ``None``,
+    ``""`` and whitespace-only output must all return ``None`` so the
+    caller raises instead of storing an empty tender.
+    """
+
+    class Completed:
+        def __init__(self, stdout: str | None) -> None:
+            self.stdout = stdout
+            self.stderr = ""
+            self.returncode = 0
+
+    @staticmethod
+    def _install_binary(monkeypatch, tmp_path):
+        import adapters.punjab_eproc as mod
+
+        binary = tmp_path / "google-chrome-stable"
+        binary.write_text("#!/bin/sh\n", encoding="utf-8")
+        monkeypatch.setattr(
+            mod.shutil,
+            "which",
+            lambda name: str(binary) if name == "google-chrome-stable" else None,
+        )
+        return mod
+
+    def test_none_stdout_returns_none(self, monkeypatch, tmp_path, caplog) -> None:
+        mod = self._install_binary(monkeypatch, tmp_path)
+        monkeypatch.setattr(
+            mod.subprocess, "run", lambda *a, **k: self.Completed(None)
+        )
+
+        with caplog.at_level("WARNING"):
+            assert mod.chrome_fetch_fallback("https://example.test/x") is None
+        assert "returned no DOM" in caplog.text
+
+    def test_empty_stdout_returns_none(self, monkeypatch, tmp_path) -> None:
+        mod = self._install_binary(monkeypatch, tmp_path)
+        monkeypatch.setattr(
+            mod.subprocess, "run", lambda *a, **k: self.Completed("")
+        )
+
+        assert mod.chrome_fetch_fallback("https://example.test/x") is None
+
+    def test_whitespace_only_stdout_returns_none(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        mod = self._install_binary(monkeypatch, tmp_path)
+        monkeypatch.setattr(
+            mod.subprocess, "run", lambda *a, **k: self.Completed(" \n\t ")
+        )
+
+        assert mod.chrome_fetch_fallback("https://example.test/x") is None
+
+    def test_decodes_chrome_output_as_utf8(self, monkeypatch, tmp_path) -> None:
+        mod = self._install_binary(monkeypatch, tmp_path)
+        captured: dict[str, object] = {}
+
+        def fake_run(command, **kwargs):
+            captured.update(kwargs)
+            return self.Completed("<html>ok</html>")
+
+        monkeypatch.setattr(mod.subprocess, "run", fake_run)
+
+        assert mod.chrome_fetch_fallback("https://example.test/x") == (
+            "<html>ok</html>"
+        )
+        assert captured["encoding"] == "utf-8"
+        assert captured["errors"] == "replace"

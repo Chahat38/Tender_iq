@@ -132,6 +132,13 @@ def chrome_fetch_fallback(url: str, timeout: float = 60.0) -> str | None:
     names matter in CI: ``apt install google-chrome-stable`` only provides
     ``google-chrome-stable``/``google-chrome``, never bare ``chrome``.
     When no binary exists a RuntimeError is raised (loud failure).
+
+    ``None`` stdout, an empty string and whitespace-only output all mean
+    "Chrome produced no usable DOM" and return ``None``; callers must
+    treat that as a failed fetch, never as an empty page. ``None`` can
+    occur when the stdout reader thread dies (for example on a locale
+    decode error), so the output is decoded as UTF-8 explicitly rather
+    than with the platform default.
     """
     candidates = [
         shutil.which("google-chrome-stable"),
@@ -168,14 +175,20 @@ def chrome_fetch_fallback(url: str, timeout: float = 60.0) -> str | None:
         command,
         capture_output=True,
         text=True,
+        # Chrome writes UTF-8. Without an explicit encoding, Windows uses
+        # the locale code page (cp1252), which can raise UnicodeDecodeError
+        # in subprocess's reader thread and leave ``stdout`` as None.
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout + 30,
         check=False,
     )
     html = completed.stdout
-    if not html.strip():
+    if not html or not html.strip():
         logger.warning(
-            "chrome headless returned no DOM for %s (stderr: %.200s)",
+            "chrome headless returned no DOM for %s (exit=%s, stderr: %.200s)",
             url,
+            getattr(completed, "returncode", "?"),
             completed.stderr,
         )
         return None

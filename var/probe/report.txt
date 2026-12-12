@@ -1,0 +1,155 @@
+--- AJK PPRA #1
+url: https://www.ajkppra.gov.pk/uploadfiles/tenderdocuments/1790250295XEYJS - Tender MC Bhimber Portal Updation Required.pdf
+fetch: HTTP 200
+verdict: NO_DOC_LINK: page has no document link at all
+anchors=1 text_chars=964247 api_hint=False
+
+--- AJK PPRA #2
+url: https://www.ajkppra.gov.pk/uploadfiles/tenderdocuments/1793795050LIX34 - Tender MC Rawalakot.pdf
+fetch: HTTP 200
+verdict: NO_DOC_LINK: page has no document link at all
+anchors=0 text_chars=1102282 api_hint=False
+
+--- EPADS #1
+url: https://epads.gov.pk/opportunities/federal/procurements/227211
+fetch: HTTP 200
+verdict: NO_DOC_LINK: page has no document link at all
+anchors=15 text_chars=1971 api_hint=False
+
+--- EPADS #2
+url: https://epads.gov.pk/opportunities/federal/procurements/233733
+fetch: HTTP 200
+verdict: EMBEDDED: documents sit in iframe/embed/object
+anchors=15 text_chars=998 api_hint=False
+embedded:
+    https://pa.epads.gov.pk/procurement/goods/224366/sbd
+
+--- GB PPRA #1
+url: https://www.gbppra.gov.pk/procurementdetails/3357
+fetch: HTTP 200
+verdict: PLAIN_LINKS: documents are ordinary <a href> files
+anchors=79 text_chars=2225 api_hint=False
+file_links:
+    https://www.gbppra.gov.pk/storage/proc_files/0eETVAsFyKnGl0wggk5fPpZeuBiaXt-metaTm90aWNlICgyKS0yLnBkZg==-.pdf
+
+--- GB PPRA #2
+url: https://www.gbppra.gov.pk/procurementdetails/3356
+fetch: HTTP 200
+verdict: PLAIN_LINKS: documents are ordinary <a href> files
+anchors=79 text_chars=2240 api_hint=False
+file_links:
+    https://www.gbppra.gov.pk/storage/proc_files/AQghKFUH2pi7Xcs7Ssc7rJ38jdrG3a-metaTm90aWNlICgyKS0xLnBkZg==-.pdf
+
+--- KPPRA Active Tenders
+(no rows with a source_url)
+
+--- NDMA Tenders
+(no rows with a source_url)
+
+--- PIA Tenders #1
+url: https://piac.com.pk/corporate/business-with-pia/tenders/1104
+fetch: HTTP 200
+verdict: PLAIN_LINKS: documents are ordinary <a href> files
+anchors=95 text_chars=3114 api_hint=False
+file_links:
+    https://piac.com.pk/corporate/images/tenders/2026/Dec/786%20CIP%20LOUNGE%20LHE%20RFP.pdf
+
+--- PIA Tenders #2
+url: https://piac.com.pk/corporate/business-with-pia/tenders/1094
+fetch: HTTP 200
+verdict: PLAIN_LINKS: documents are ordinary <a href> files
+anchors=95 text_chars=2994 api_hint=False
+file_links:
+    https://piac.com.pk/corporate/images/tenders/2026/Dec/RFP%20Cabin%20cleaning%20PEW.pdf
+
+--- POF Tenders #1
+url: https://epms.ppra.gov.pk/public/tenders/tender-details/TS0000017449E
+fetch: HTTP 200
+verdict: HINT_ONLY: download-like links without file extensions
+anchors=17 text_chars=1429 api_hint=False
+hint_links:
+    'Download Tender Document' -> https://epms.ppra.gov.pk/pdf?file=dGVuZGVyX2F0dGFjaG1lbnRzL1RFXzAwMDMxMjg1NzE2LnBkZg==
+    'Download Advertisement' -> https://epms.ppra.gov.pk/pdf?file=YWR2ZXJ0aXNlbWVudF9kb2NzL0lUQl8wMDAzMTI4NTcxNi5wZGY=
+
+--- POF Tenders #2
+url: https://epms.ppra.gov.pk/public/tenders/tender-details/TS0000017447E
+fetch: HTTP 200
+verdict: HINT_ONLY: download-like links without file extensions
+anchors=17 text_chars=1413 api_hint=False
+hint_links:
+    'Download Tender Document' -> https://epms.ppra.gov.pk/pdf?file=dGVuZGVyX2F0dGFjaG1lbnRzL1RFXzAwNTcyMTY1NzE2LnBkZg==
+    'Download Advertisement' -> https://epms.ppra.gov.pk/pdf?file=YWR2ZXJ0aXNlbWVudF9kb2NzL0lUQl8wMDU3MjE2NTcxNi5wZGY=
+
+--- PPRA EPMS #1
+url: https://epms.ppra.gov.pk/public/tenders/tender-details/TS0000014164E
+fetch: HTTP 200
+verdict: HINT_ONLY: download-like links without file extensions
+anchors=17 text_chars=1768 api_hint=False
+hint_links:
+    'Download Tender Document' -> https://epms.ppra.gov.pk/pdf?file=dGVuZGVyX2F0dGFjaG1lbnRzLzE3LTEtRW9JLU5vdGljZS1fUE1DU0MucGRm
+    'Download Advertisement' -> https://epms.ppra.gov.pk/pdf?file=YWR2ZXJ0aXNlbWVudF9kb2NzL0NvcnJpZ2VuZHVtXzJfNy5wZGY=
+
+--- PPRA EPMS #2
+url: https://epms.ppra.gov.pk/public/tenders/tender-details/TS0000016977E
+fetch: HTTP 200
+verdict: HINT_ONLY: download-like links without file extensions
+anchors=17 text_chars=2567 api_hint=False
+hint_links:
+    'Download Tender Document' -> https://epms.ppra.gov.pk/pdf?file=dGVuZGVyX2F0dGFjaG1lbnRzL0JpZGRpbmdfRG9jdW1lbnRfQ29ycmlnZW5kdW1fMl9Ob25fU29sYXJfMjZfMTFfMjAyNi5wZGY=
+    'Download Advertisement' -> https://epms.ppra.gov.pk/pdf?file=YWR2ZXJ0aXNlbWVudF9kb2NzL1Byb2N1cmVtZW50X05vdGljZV9FUEFEU19hbmRfTmV3c3BhcGVyX0FkdmVydGlzZW1lbnRfTm9uX1NvbGFyX0NvcnJpZ2VuZHVtXzJfMjZfMTFfMjAyNi5wZGY=
+
+--- PTCL Tenders #1
+url: https://ptcl.com.pk/Home/TenderDetail/?ItemId=4651
+fetch: HTTP 200
+verdict: PLAIN_LINKS: documents are ordinary <a href> files
+anchors=252 text_chars=5017 api_hint=True
+file_links:
+    https://ptcl.com.pk/images/tender/tendernoticeframeagreementforframecontractforrmdgsbmsforscndomainkarachisouthzone.docx
+embedded:
+    https://www.googletagmanager.com/ns.html?id=GTM-TZDHDRW
+
+--- PTCL Tenders #2
+url: https://ptcl.com.pk/Home/TenderDetail/?ItemId=4652
+fetch: HTTP 200
+verdict: PLAIN_LINKS: documents are ordinary <a href> files
+anchors=252 text_chars=4997 api_hint=True
+file_links:
+    https://ptcl.com.pk/images/tender/tendernoticeframeagreementforjanitorialandhousekeepingservicesingtrsltr.docx
+embedded:
+    https://www.googletagmanager.com/ns.html?id=GTM-TZDHDRW
+
+--- Pakistan Railways #1
+url: https://www.pakrail.gov.pk/Tenders/TenderDetails.aspx?ID=19451
+fetch: HTTP 200
+verdict: NO_DOC_LINK: page has no document link at all
+anchors=49 text_chars=1221 api_hint=False
+
+--- Pakistan Railways #2
+url: https://www.pakrail.gov.pk/Tenders/TenderDetails.aspx?ID=19458
+fetch: HTTP 200
+verdict: NO_DOC_LINK: page has no document link at all
+anchors=49 text_chars=1235 api_hint=False
+
+--- Punjab eProcurement
+(no rows with a source_url)
+
+--- SPPRA Sindh
+(no rows with a source_url)
+
+--- World Bank Procurement Notices #1
+url: https://projects.worldbank.org/en/projects-operations/procurement-detail/OP00481855
+fetch: HTTP 200
+verdict: JS_DRIVEN: links come from scripts/API, look in Network tab
+anchors=33 text_chars=303 api_hint=True
+script_url_hits:
+    //search.worldbank.org/api/procnotices?format=xml&apilang=en&fl=project_name&id=OP00481855&apilang=en
+    //search.worldbank.org/api/v2/procnotices?format=xml&apilang=en&fl=project_name&id=OP00481855&apilang=en
+
+--- World Bank Procurement Notices #2
+url: https://projects.worldbank.org/en/projects-operations/procurement-detail/OP00483119
+fetch: HTTP 200
+verdict: JS_DRIVEN: links come from scripts/API, look in Network tab
+anchors=33 text_chars=303 api_hint=True
+script_url_hits:
+    //search.worldbank.org/api/procnotices?format=xml&apilang=en&fl=project_name&id=OP00483119&apilang=en
+    //search.worldbank.org/api/v2/procnotices?format=xml&apilang=en&fl=project_name&id=OP00483119&apilang=en

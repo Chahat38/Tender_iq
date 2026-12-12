@@ -26,6 +26,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
+from filters import (
+    normalize_status,
+    parse_exclude,
+    postgres_exclude_predicates,
+)
 from models import NormalizedOpportunity
 from search import (
     _QUERY_MAX_TOKENS as _PG_QUERY_MAX_TOKENS,
@@ -37,10 +42,17 @@ from storage_common import (
     collect_changes,
     db_value,
     filename_from_url,
+    interleave_by_source,
+    plan_document_sync,
+    sync_report,
     utc_now_iso,
 )
 
 logger = logging.getLogger(__name__)
+
+#: Queue read multiplier so the per-source interleave can fill the batch
+#: from every portal; same value and reasoning as the SQLite backend.
+_QUEUE_SOURCE_FANOUT = 50
 
 _INSERT_COLUMNS = (
     "source_id",
@@ -69,10 +81,22 @@ _INSERT_COLUMNS = (
 #: Text columns the SQLite FTS5 backend indexes (search.py). The
 #: Postgres search fallback matches in exactly these columns so both
 #: backends agree on what a query can hit.
-_PG_SEARCH_COLUMNS = ("title", "organization", "description", "category", "location")
+_PG_SEARCH_COLUMNS = ("title", "description", "category", "location", "reference_number")
 
 #: Hard cap on results per search() call, mirroring search.py.
 _PG_RESULT_LIMIT_MAX = 200
+
+
+def _pg_append_filter(
+    clause: str | None, params: list[Any] | None
+) -> tuple[str, list[Any]]:
+    """Turn a " WHERE ..." clause into an " AND (...)" suffix (Postgres)."""
+    if not clause:
+        return "", []
+    inner = clause.strip()
+    if inner.upper().startswith("WHERE "):
+        inner = inner[len("WHERE ") :]
+    return f" AND ({inner})", list(params or [])
 
 
 def _escape_like(text: str) -> str:
@@ -548,18 +572,45 @@ class PostgresStorage:
 
     def _sync_documents(
         self, cur: Any, opportunity_id: int, urls: list[str]
-    ) -> None:
-        """Replace the stored document list for an opportunity."""
+    ) -> dict[str, Any]:
+        """Reconcile the stored document list with the latest collection.
+
+        Same rules as the SQLite backend (shared planner in
+        :func:`storage_common.plan_document_sync`): a row whose
+        normalized URL is still listed is left untouched (download
+        hash, storage path, fetched_at and extracted text survive), new
+        URLs are inserted, and only rows whose URL disappeared are
+        deleted. An empty list deletes nothing; disk files are never
+        touched. Returns ``{"added", "kept", "removed"}``.
+        """
         cur.execute(
-            "DELETE FROM opportunity_documents WHERE opportunity_id = %s",
+            "SELECT id, url FROM opportunity_documents WHERE opportunity_id = %s "
+            "ORDER BY id",
             (opportunity_id,),
         )
-        for url in urls:
+        rows = cur.fetchall()
+        plan = plan_document_sync(((int(row["id"]), str(row["url"])) for row in rows), urls)
+        for document_id in plan["delete"]:
+            cur.execute("DELETE FROM opportunity_documents WHERE id = %s", (document_id,))
+        for url in plan["insert"]:
             cur.execute(
                 "INSERT INTO opportunity_documents (opportunity_id, url, filename) "
                 "VALUES (%s, %s, %s)",
                 (opportunity_id, url, filename_from_url(url)),
             )
+        report = sync_report(
+            len(plan["insert"]),
+            len(rows) - len(plan["delete"]),
+            plan["removed"],
+        )
+        if report["removed"]:
+            logger.warning(
+                "opportunity %s: removed %d document row(s) no longer listed: %s",
+                opportunity_id,
+                len(report["removed"]),
+                report["removed"],
+            )
+        return report
 
     # ------------------------------------------------------------------
     # read helpers (parity with the SQLite backend)
@@ -571,6 +622,40 @@ class PostgresStorage:
             cur.execute("SELECT * FROM opportunities WHERE id = %s", (opportunity_id,))
             row = cur.fetchone()
         return _serialise(row)
+
+    def requeue_missing_document_files(self, exists: Any) -> int:
+        """Clear storage paths whose file is gone, so they queue again."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, storage_path FROM opportunity_documents "
+                "WHERE storage_path IS NOT NULL"
+            )
+            rows = cur.fetchall()
+            missing = [
+                int(row["id"])
+                for row in rows
+                if not exists(str(row["storage_path"]))
+            ]
+            for document_id in missing:
+                cur.execute(
+                    "UPDATE opportunity_documents SET storage_path = NULL, "
+                    "fetched_at = NULL, extraction_status = NULL "
+                    "WHERE id = %s",
+                    (document_id,),
+                )
+        if missing:
+            self.conn.commit()
+        return len(missing)
+
+    def get_document(self, document_id: int) -> dict[str, Any] | None:
+        """One document row by id, or None."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM opportunity_documents WHERE id = %s",
+                (document_id,),
+            )
+            row = cur.fetchone()
+        return _serialise(row) if row is not None else None
 
     def get_documents(self, opportunity_id: int) -> list[dict[str, Any]]:
         """Return the documents attached to an opportunity."""
@@ -598,17 +683,48 @@ class PostgresStorage:
     # document pipeline (Stage 5)
     # ------------------------------------------------------------------
 
-    def list_documents_needing_fetch(self, limit: int = 100) -> list[dict[str, Any]]:
-        """Return document rows never fetched (or never attempted)."""
+    def list_documents_needing_fetch(
+        self, limit: int = 0, source_name: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Return document rows never fetched (or never attempted).
+
+        Round-robin per source (one document from each portal in turn,
+        newest tender first inside a source), matching the SQLite
+        backend. ``limit=0`` means every queued document (interleaved);
+        ``source_name`` restricts the queue to one portal.
+        """
+        sql = (
+            "SELECT d.id, d.opportunity_id, d.url, d.filename, "
+            "s.name AS source_name FROM opportunity_documents d "
+            "JOIN opportunities o ON o.id = d.opportunity_id "
+            "JOIN procurement_sources s ON s.id = o.source_id "
+            "WHERE d.storage_path IS NULL AND d.fetched_at IS NULL"
+        )
+        params: list[Any] = []
+        if source_name:
+            sql += " AND s.name = %s"
+            params.append(source_name)
+        sql += " ORDER BY d.opportunity_id DESC, d.id"
+        if limit and limit > 0:
+            sql += " LIMIT %s"
+            params.append(limit * _QUEUE_SOURCE_FANOUT)
         with self.conn.cursor() as cur:
-            cur.execute(
-                "SELECT id, opportunity_id, url, filename FROM opportunity_documents "
-                "WHERE storage_path IS NULL AND fetched_at IS NULL "
-                "ORDER BY id LIMIT %s",
-                (limit,),
-            )
+            cur.execute(sql, params)
             rows = cur.fetchall()
-        return [_serialise(row) for row in rows]
+        return interleave_by_source(
+            (_serialise(row) for row in rows),
+            limit=limit,
+            source_order=self._queue_source_order(source_name),
+        )
+
+    def _queue_source_order(self, source_name: str | None) -> list[str]:
+        """Source names in collection order (``sources.id``) for the queue."""
+        if source_name:
+            return [source_name]
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT name FROM procurement_sources ORDER BY id")
+            rows = cur.fetchall()
+        return [str(row["name"]) for row in rows]
 
     def mark_document_fetched(
         self,
@@ -641,16 +757,157 @@ class PostgresStorage:
         self.conn.commit()
 
     def mark_document_extracted(
-        self, document_id: int, *, extracted_text: str | None, extracted_at: str
+        self,
+        document_id: int,
+        *,
+        extracted_text: str | None,
+        extracted_at: str,
+        extraction_method: str | None = None,
+        extraction_status: str | None = None,
+        page_count: int | None = None,
+        ocr_pages: int | None = None,
+        ocr_confidence: float | None = None,
+        page_texts: str | None = None,
     ) -> None:
-        """Store extracted text (or None when extraction found nothing)."""
+        """Store extracted text and per-page read method."""
         with self.conn.cursor() as cur:
             cur.execute(
                 "UPDATE opportunity_documents SET extracted_text = %s, "
-                "extracted_at = %s WHERE id = %s",
-                (extracted_text, extracted_at, document_id),
+                "extracted_at = %s, extraction_method = %s, "
+                "extraction_status = %s, page_count = %s, ocr_pages = %s, "
+                "ocr_confidence = %s, page_texts = %s WHERE id = %s",
+                (
+                    extracted_text,
+                    extracted_at,
+                    extraction_method,
+                    extraction_status,
+                    page_count,
+                    ocr_pages,
+                    ocr_confidence,
+                    page_texts,
+                    document_id,
+                ),
             )
         self.conn.commit()
+
+    def mark_document_extraction_failed(
+        self, document_id: int, *, status: str, extracted_at: str
+    ) -> None:
+        """Record why a downloaded document could not be read."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "UPDATE opportunity_documents SET extraction_status = %s, "
+                "extracted_at = %s WHERE id = %s",
+                (status, extracted_at, document_id),
+            )
+        self.conn.commit()
+
+    def list_documents_with_page_texts(
+        self, limit: int = 0
+    ) -> list[dict[str, Any]]:
+        """Downloaded documents that carry page-level text (newest first)."""
+        sql = (
+            "SELECT id, opportunity_id, page_texts FROM opportunity_documents "
+            "WHERE page_texts IS NOT NULL AND page_texts <> '' "
+            "ORDER BY opportunity_id DESC, id"
+        )
+        params: tuple[Any, ...] = ()
+        if limit and limit > 0:
+            sql += " LIMIT %s"
+            params = (limit,)
+        with self.conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        return [_serialise(row) for row in rows]
+
+    def replace_extracted_fields(
+        self, opportunity_id: int, fields: dict[str, Any]
+    ) -> int:
+        """Replace the extracted fields of one opportunity (Postgres)."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM opportunity_field_provenance "
+                "WHERE opportunity_id = %s",
+                (opportunity_id,),
+            )
+            for name, field in fields.items():
+                cur.execute(
+                    "INSERT INTO opportunity_field_provenance "
+                    "(opportunity_id, field_name, value, page, "
+                    "source_sentence, method, confidence) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                    (
+                        opportunity_id,
+                        name,
+                        field.value,
+                        field.page,
+                        field.sentence,
+                        field.method,
+                        field.confidence,
+                    ),
+                )
+        self.conn.commit()
+        return len(fields)
+
+    def add_sector_correction(
+        self,
+        opportunity_id: int,
+        *,
+        user_id: str,
+        new_sector: str,
+    ) -> dict[str, Any] | None:
+        """Record a user's industry correction and apply it at once."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT sector FROM opportunities WHERE id = %s",
+                (opportunity_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            old_sector = row["sector"]
+            cur.execute(
+                "INSERT INTO sector_corrections "
+                "(opportunity_id, user_id, old_sector, new_sector) "
+                "VALUES (%s, %s, %s, %s)",
+                (opportunity_id, user_id, old_sector, new_sector),
+            )
+            cur.execute(
+                "UPDATE opportunities SET sector = %s, sector_source = 'user' "
+                "WHERE id = %s",
+                (new_sector, opportunity_id),
+            )
+        self.conn.commit()
+        return {
+            "opportunity_id": opportunity_id,
+            "old_sector": old_sector,
+            "sector": new_sector,
+            "sector_source": "user",
+        }
+
+    def list_sector_corrections(self, limit: int = 200) -> list[dict[str, Any]]:
+        """Newest industry corrections (labelled data for tuning)."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT opportunity_id, user_id, old_sector, new_sector, "
+                "created_at FROM sector_corrections "
+                "ORDER BY created_at DESC, id DESC LIMIT %s",
+                (limit,),
+            )
+            rows = cur.fetchall()
+        return [_serialise(row) for row in rows]
+
+    def get_extracted_fields(self, opportunity_id: int) -> list[dict[str, Any]]:
+        """Extracted fields of one opportunity, in a stable order."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT field_name, value, page, source_sentence, method, "
+                "confidence FROM opportunity_field_provenance "
+                "WHERE opportunity_id = %s ORDER BY field_name",
+                (opportunity_id,),
+            )
+            rows = cur.fetchall()
+        return [_serialise(row) for row in rows]
 
     def clear_failed_document_fetches(self) -> int:
         """Re-queue every attempted-but-failed document; returns count."""
@@ -880,11 +1137,76 @@ class PostgresStorage:
         """Every profile (user + alert threshold), stable order."""
         with self.conn.cursor() as cur:
             cur.execute(
-                "SELECT user_id, company_name, plan, alert_threshold "
-                "FROM profiles ORDER BY user_id"
+                "SELECT user_id, company_name, plan, alert_threshold, "
+                "exclude_words FROM profiles ORDER BY user_id"
             )
             rows = cur.fetchall()
         return [_serialise(row) for row in rows]
+
+    def save_profile_preferences(
+        self,
+        user_id: str,
+        *,
+        sectors: list[str] | None = None,
+        source_ids: list[int] | None = None,
+        buyers: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Store the user's saved industry/source/buyer filters."""
+        import json
+
+        payload = {
+            "sectors": sectors or [],
+            "source_ids": source_ids or [],
+            "buyers": buyers or [],
+        }
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO profile_preferences "
+                "(user_id, sectors, source_ids, buyers, updated_at) "
+                "VALUES (%s, %s, %s, %s, now()) "
+                "ON CONFLICT (user_id) DO UPDATE SET "
+                "sectors = EXCLUDED.sectors, "
+                "source_ids = EXCLUDED.source_ids, "
+                "buyers = EXCLUDED.buyers, updated_at = now()",
+                (
+                    user_id,
+                    json.dumps(payload["sectors"]),
+                    json.dumps(payload["source_ids"]),
+                    json.dumps(payload["buyers"]),
+                ),
+            )
+        self.conn.commit()
+        return self.get_profile_preferences(user_id)
+
+    def get_profile_preferences(self, user_id: str) -> dict[str, Any]:
+        """Saved filters for one user; empty lists when none are stored."""
+        import json
+
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT user_id, sectors, source_ids, buyers, updated_at "
+                "FROM profile_preferences WHERE user_id = %s",
+                (user_id,),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return {
+                "user_id": user_id,
+                "sectors": [],
+                "source_ids": [],
+                "buyers": [],
+                "updated_at": None,
+            }
+        result = _serialise(row)
+        for field in ("sectors", "source_ids", "buyers"):
+            raw = result.get(field)
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw)
+                except ValueError:
+                    raw = []
+            result[field] = raw if isinstance(raw, list) else []
+        return result
 
     def list_match_alert_candidates(
         self, user_id: str, *, min_score: int, limit: int = 500
@@ -892,7 +1214,9 @@ class PostgresStorage:
         """Matched opportunities with no ``new_match`` alert yet."""
         with self.conn.cursor() as cur:
             cur.execute(
-                "SELECT o.id, o.title, m.relevance_score, m.level, m.reasons "
+                "SELECT o.id, o.title, o.description, o.category, "
+                "o.organization, o.sector, o.source_id, "
+                "m.relevance_score, m.level, m.reasons "
                 "FROM opportunity_matches m "
                 "JOIN opportunities o ON o.id = m.opportunity_id "
                 "WHERE m.user_id = %s AND m.relevance_score >= %s "
@@ -911,7 +1235,9 @@ class PostgresStorage:
         """Deadlined opportunities the user watches (matched or saved)."""
         with self.conn.cursor() as cur:
             cur.execute(
-                "SELECT o.id, o.title, o.deadline FROM opportunities o "
+                "SELECT o.id, o.title, o.description, o.category, o.deadline, "
+                "o.organization, o.sector, o.source_id "
+                "FROM opportunities o "
                 "WHERE o.deadline IS NOT NULL "
                 "AND ("
                 "  EXISTS (SELECT 1 FROM opportunity_matches m "
@@ -939,7 +1265,9 @@ class PostgresStorage:
         """Watched opportunities with updates and no alert of this type."""
         with self.conn.cursor() as cur:
             cur.execute(
-                "SELECT o.id, o.title, MAX(u.detected_at) AS latest_update "
+                "SELECT o.id, o.title, o.description, o.category, "
+                "o.organization, o.sector, o.source_id, "
+                "MAX(u.detected_at) AS latest_update "
                 "FROM opportunities o "
                 "JOIN opportunity_updates u ON u.opportunity_id = o.id "
                 "WHERE u.field = COALESCE(%s, u.field) "
@@ -954,7 +1282,9 @@ class PostgresStorage:
                 "AND NOT EXISTS ("
                 "  SELECT 1 FROM alerts a WHERE a.user_id = %s "
                 "  AND a.opportunity_id = o.id AND a.type = %s) "
-                "GROUP BY o.id, o.title ORDER BY o.id LIMIT %s",
+                "GROUP BY o.id, o.title, o.description, o.category, "
+                "o.organization, o.sector, o.source_id "
+                "ORDER BY o.id LIMIT %s",
                 (field, exclude_field, user_id, min_score, user_id,
                  user_id, alert_type, limit),
             )
@@ -1030,6 +1360,10 @@ class PostgresStorage:
         sector: str | None = None,
         department: str | None = None,
         sort: str = "newest",
+        exclude: str | list[str] | None = None,
+        status: str | None = None,
+        buyer: str | None = None,
+        exclude_expired: Any = None,
     ) -> list[dict[str, Any]]:
         """Return a page of opportunities, newest first, as plain dicts.
 
@@ -1063,6 +1397,9 @@ class PostgresStorage:
             procurement_type=procurement_type,
             sector=sector,
             department=department,
+            exclude=exclude,
+            status=status,
+            buyer=buyer,
         )
         if sort == "closing":
             order_by = (
@@ -1083,7 +1420,44 @@ class PostgresStorage:
                 (*params, limit, offset),
             )
             rows = cur.fetchall()
-        return [_serialise(row) for row in rows]
+        result = [_serialise(row) for row in rows]
+        self._attach_document_summaries(result)
+        return result
+
+    def _attach_document_summaries(
+        self, rows: list[dict[str, Any]], preview: int = 3
+    ) -> None:
+        """Add ``documents`` (first ``preview`` links) and ``document_count``.
+
+        Postgres mirror of :meth:`storage.Storage._attach_document_summaries`:
+        one ``= ANY(%s)`` query covers the whole page instead of one query
+        per opportunity. Tenders without documents get ``[]`` and ``0``.
+        """
+        if not rows:
+            return
+        ids = [int(row["id"]) for row in rows]
+        documents: dict[int, list[dict[str, Any]]] = {}
+        counts: dict[int, int] = {}
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT opportunity_id, url, filename "
+                "FROM opportunity_documents "
+                "WHERE opportunity_id = ANY(%s) "
+                "ORDER BY opportunity_id, id",
+                (ids,),
+            )
+            for doc in cur.fetchall():
+                opportunity_id = int(doc["opportunity_id"])
+                counts[opportunity_id] = counts.get(opportunity_id, 0) + 1
+                bucket = documents.setdefault(opportunity_id, [])
+                if len(bucket) < preview:
+                    bucket.append(
+                        {"url": doc["url"], "filename": doc["filename"]}
+                    )
+        for row in rows:
+            opportunity_id = int(row["id"])
+            row["documents"] = documents.get(opportunity_id, [])
+            row["document_count"] = counts.get(opportunity_id, 0)
 
     def count_opportunities(
         self,
@@ -1101,6 +1475,10 @@ class PostgresStorage:
         procurement_type: str | None = None,
         sector: str | None = None,
         department: str | None = None,
+        exclude: str | list[str] | None = None,
+        status: str | None = None,
+        buyer: str | None = None,
+        exclude_expired: Any = None,
     ) -> int:
         """Count opportunities matching the list_opportunities filters.
 
@@ -1122,6 +1500,9 @@ class PostgresStorage:
             procurement_type=procurement_type,
             sector=sector,
             department=department,
+            exclude=exclude,
+            status=status,
+            buyer=buyer,
         )
         with self.conn.cursor() as cur:
             cur.execute(
@@ -1146,6 +1527,9 @@ class PostgresStorage:
         sector: str | None = None,
         department: str | None = None,
         source_ids: list[int] | None = None,
+        exclude: str | list[str] | None = None,
+        status: str | None = None,
+        buyer: str | None = None,
     ) -> tuple[str, list[Any]]:
         """Build the WHERE clause shared by the two read methods.
 
@@ -1239,6 +1623,31 @@ class PostgresStorage:
             else:
                 where.append("(o.deadline IS NOT NULL AND o.deadline > %s)")
                 params.append(deadline_after)
+        if buyer:
+            where.append("o.organization ILIKE %s ESCAPE '\\'")
+            params.append(f"%{buyer}%")
+        exclude_terms = parse_exclude(exclude)
+        if exclude_terms:
+            exclude_where, exclude_params = postgres_exclude_predicates(
+                exclude_terms, alias="o"
+            )
+            where.extend(exclude_where)
+            params.extend(exclude_params)
+        canonical_status = normalize_status(status)
+        if canonical_status:
+            now = datetime.now(timezone.utc)
+            if canonical_status == "open":
+                where.append("(o.deadline IS NULL OR o.deadline > %s)")
+                params.append(now)
+            elif canonical_status == "closing":
+                where.append(
+                    "(o.deadline IS NOT NULL AND o.deadline > %s"
+                    " AND o.deadline <= %s)"
+                )
+                params.extend([now, now + timedelta(days=7)])
+            else:
+                where.append("(o.deadline IS NOT NULL AND o.deadline <= %s)")
+                params.append(now)
         if primary_only and source_id is None:
             where.append("o.is_primary = TRUE")
         clause = f" WHERE {' AND '.join(where)}" if where else ""
@@ -1318,7 +1727,8 @@ class PostgresStorage:
         with self.conn.cursor() as cur:
             cur.execute(
             "SELECT id, title, organization, description, location, province, "
-            "sector, department, category FROM opportunities"
+            "sector, secondary_sector, sector_source, department, category "
+            "FROM opportunities"
             )
             rows = cur.fetchall()
         return [dict(row) for row in rows]
@@ -1329,7 +1739,15 @@ class PostgresStorage:
         Only the four known column names are accepted, so the SQL is never
         built from user input.
         """
-        allowed = ("location", "province", "sector", "department", "category")
+        allowed = (
+            "location",
+            "province",
+            "sector",
+            "secondary_sector",
+            "sector_source",
+            "department",
+            "category",
+        )
         updates = [(key, values[key]) for key in allowed if values.get(key)]
         if not updates:
             return
@@ -1383,12 +1801,19 @@ class PostgresStorage:
         return [dict(r) for r in rows]
 
     def list_new_tenders(
-        self, days: int, limit: int = 50, *, now: Any = None
+        self,
+        days: int,
+        limit: int = 50,
+        *,
+        now: Any = None,
+        filter_clause: str | None = None,
+        filter_params: list[Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Primary rows published within the window, newest first."""
         now = now or datetime.now(timezone.utc)
         cutoff = (now - timedelta(days=days)).isoformat()
         limit = min(max(int(limit), 0), 500)
+        extra, extra_params = _pg_append_filter(filter_clause, filter_params)
         with self.conn.cursor() as cur:
             cur.execute(
                 "SELECT o.id, o.source_id, o.external_id, o.reference_number, "
@@ -1399,21 +1824,28 @@ class PostgresStorage:
                 "o.last_seen_at, o.last_verified_at "
                 "FROM opportunities o "
                 "WHERE o.is_primary = TRUE AND o.published_at IS NOT NULL "
-                "AND o.published_at >= %s "
-                "ORDER BY o.published_at DESC, o.id DESC LIMIT %s",
-                (cutoff, limit),
+                "AND o.published_at >= %s" + extra +
+                " ORDER BY o.published_at DESC, o.id DESC LIMIT %s",
+                (cutoff, *extra_params, limit),
             )
             rows = cur.fetchall()
         return [_serialise(row) for row in rows]
 
     def list_closing_soon(
-        self, days: int, limit: int = 50, *, now: Any = None
+        self,
+        days: int,
+        limit: int = 50,
+        *,
+        now: Any = None,
+        filter_clause: str | None = None,
+        filter_params: list[Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Primary rows whose deadline is within the window, soonest first."""
         now = now or datetime.now(timezone.utc)
         today = now.isoformat()
         horizon = (now + timedelta(days=days)).isoformat()
         limit = min(max(int(limit), 0), 500)
+        extra, extra_params = _pg_append_filter(filter_clause, filter_params)
         with self.conn.cursor() as cur:
             cur.execute(
                 "SELECT o.id, o.source_id, o.external_id, o.reference_number, "
@@ -1424,9 +1856,9 @@ class PostgresStorage:
                 "o.last_seen_at, o.last_verified_at "
                 "FROM opportunities o "
                 "WHERE o.is_primary = TRUE AND o.deadline IS NOT NULL "
-                "AND o.deadline >= %s AND o.deadline <= %s "
-                "ORDER BY o.deadline ASC, o.id DESC LIMIT %s",
-                (today, horizon, limit),
+                "AND o.deadline >= %s AND o.deadline <= %s" + extra +
+                " ORDER BY o.deadline ASC, o.id DESC LIMIT %s",
+                (today, horizon, *extra_params, limit),
             )
             rows = cur.fetchall()
         return [_serialise(row) for row in rows]
@@ -1559,7 +1991,7 @@ class PostgresStorage:
             )
             where.append(f"({term})")
             w_params.extend([pattern] * len(_PG_SEARCH_COLUMNS))
-            for col, weight in (("title", 2), ("organization", 1)):
+            for col, weight in (("title", 3), ("reference_number", 2)):
                 rank_terms.append(
                     f"(CASE WHEN o.{col} ILIKE %s ESCAPE '\\' THEN {weight} ELSE 0 END)"
                 )

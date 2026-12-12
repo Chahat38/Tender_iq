@@ -15,7 +15,11 @@ import { OpportunityTable, type TableRow } from "./components/OpportunityTable";
 import { Pagination } from "./components/Pagination";
 import { SearchBar } from "./components/SearchBar";
 import { FilterBar, type FilterValues } from "./components/FilterBar";
-import { EMPTY_FILTERS, filtersAreDefault } from "./components/FilterBar";
+import {
+  filtersAreDefault,
+  filtersFromQuery,
+  filtersToQuery,
+} from "./components/FilterBar";
 import { NavBar, type PageName } from "./components/NavBar";
 import { NotificationsPage } from "./pages/NotificationsPage";
 import { SourcesPage } from "./pages/SourcesPage";
@@ -59,7 +63,10 @@ function pageName(route: Route): PageName {
 
 /** Footer credit listing every registered source, so new sources need no edit. */
 function sourceFootnote(sources: Source[]): string {
-  const names = sources.map((source) => source.name);
+  // Only portals that actually hold tenders are named in the footer.
+  const names = sources
+    .filter((source) => source.opportunity_count > 0)
+    .map((source) => source.name);
   if (names.length === 0) {
     return "Pakistan's public procurement portals.";
   }
@@ -78,6 +85,9 @@ function toRow(opportunity: Opportunity): TableRow {
     deadline: opportunity.deadline,
     externalId: opportunity.external_id,
     snippet: null,
+    sourceUrl: opportunity.source_url,
+    documents: opportunity.documents ?? [],
+    documentCount: opportunity.document_count ?? 0,
   };
 }
 
@@ -90,6 +100,9 @@ function hitToRow(hit: SearchHit): TableRow {
     deadline: hit.deadline,
     externalId: hit.external_id,
     snippet: hit.snippet,
+    sourceUrl: hit.source_url,
+    documents: [],
+    documentCount: 0,
   };
 }
 
@@ -113,9 +126,20 @@ export default function App() {
   const [sourceFacetIds, setSourceFacetIds] = useState<number[] | undefined>(
     undefined,
   );
-  const [filters, setFilters] = useState<FilterValues>(EMPTY_FILTERS);
-  const [searchInput, setSearchInput] = useState("");
-  const [searchQuery, setSearchQuery] = useState("");
+  const initialParams = new URLSearchParams(
+    window.location.hash.includes("?")
+      ? window.location.hash.split("?", 2)[1]
+      : "",
+  );
+  const [filters, setFilters] = useState<FilterValues>(() =>
+    filtersFromQuery(initialParams.toString()),
+  );
+  const [searchInput, setSearchInput] = useState(
+    () => initialParams.get("q") ?? "",
+  );
+  const [searchQuery, setSearchQuery] = useState(
+    () => initialParams.get("q") ?? "",
+  );
   const [offset, setOffset] = useState(0);
   const [rows, setRows] = useState<TableRow[]>([]);
   const [total, setTotal] = useState(0);
@@ -197,6 +221,10 @@ export default function App() {
         sector: filters.sector || undefined,
         department: filters.department || undefined,
         procurementType: filters.procurementType || undefined,
+        buyer: filters.buyer || undefined,
+        status: filters.status || undefined,
+        exclude:
+          filters.excludeWords.length > 0 ? filters.excludeWords : undefined,
         deadlineFrom: filters.deadlineFrom || undefined,
         deadlineTo: filters.deadlineTo || undefined,
         includeDuplicates: filters.includeDuplicates || undefined,
@@ -231,6 +259,9 @@ export default function App() {
     filters.sector,
     filters.department,
     filters.procurementType,
+    filters.buyer,
+    filters.status,
+    filters.excludeWords,
     filters.deadlineFrom,
     filters.deadlineTo,
     filters.includeDuplicates,
@@ -255,6 +286,10 @@ export default function App() {
       sector: filters.sector || undefined,
       department: filters.department || undefined,
       procurementType: filters.procurementType || undefined,
+      buyer: filters.buyer || undefined,
+      status: filters.status || undefined,
+      exclude:
+        filters.excludeWords.length > 0 ? filters.excludeWords : undefined,
       includeDuplicates: filters.includeDuplicates || undefined,
       deadlineFrom: filters.deadlineFrom || undefined,
       deadlineTo: filters.deadlineTo || undefined,
@@ -299,6 +334,23 @@ export default function App() {
       });
     return () => controller.abort();
   }, [route.page, searchQuery, offset, filters]);
+
+  // Keep the filter state in the URL, so a view can be shared and the
+  // back button restores it. Only the tenders page owns the query string.
+  useEffect(() => {
+    if (route.page !== "tenders") {
+      return;
+    }
+    const params = new URLSearchParams(filtersToQuery(filters));
+    if (searchQuery.trim()) {
+      params.set("q", searchQuery.trim());
+    }
+    const query = params.toString();
+    const next = `#/tenders${query ? `?${query}` : ""}`;
+    if (window.location.hash !== next) {
+      window.history.replaceState(null, "", next);
+    }
+  }, [filters, searchQuery, route.page]);
 
   function handleFiltersChange(next: FilterValues) {
     setFilters(next);
@@ -357,7 +409,7 @@ export default function App() {
           <SourcesPage />
         ) : (
           <>
-            <section className="relative overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/70 p-6 sm:p-8">
+            <section className="relative overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/70 p-4 sm:p-8">
               <div
                 aria-hidden="true"
                 className="pointer-events-none absolute -right-24 -top-24 h-64 w-64 rounded-full bg-gradient-to-br from-sky-500/20 to-indigo-500/10 blur-2xl"
@@ -367,16 +419,16 @@ export default function App() {
                   <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
                   Live public tender tracker
                 </span>
-                <h1 className="mt-4 text-2xl font-bold tracking-tight text-slate-50 sm:text-3xl">
+                <h1 className="mt-2 text-xl font-bold tracking-tight text-slate-50 sm:mt-4 sm:text-3xl">
                   Public tenders, one clear list
                 </h1>
-                <p className="mt-3 max-w-2xl text-sm leading-relaxed text-slate-400 sm:text-base">
+                <p className="mt-3 hidden max-w-2xl text-sm leading-relaxed text-slate-400 sm:block sm:text-base">
                   TenderScout AI pulls verified public procurement notices from
                   Pakistan&apos;s official portals, collapses duplicates onto one
                   record, and watches deadlines for you. Search, filter, and
                   draft bid documents from a tender&apos;s detail page.
                 </p>
-                <div className="mt-6 flex flex-wrap items-center gap-3">
+                <div className="mt-6 hidden flex-wrap items-center gap-3 sm:flex">
                   <button
                     type="button"
                     onClick={() => navigate("#/notifications")}
@@ -448,8 +500,12 @@ export default function App() {
             ) : null}
             {!filters.includeDuplicates && !error ? (
               <p className="mt-4 text-xs text-slate-500">
-                Duplicates are collapsed — tick “Show mirror listings” to see
-                every portal&apos;s copy.
+                {total.toLocaleString("en-US")} tenders match. Showing{" "}
+                {Math.min(PAGE_SIZE, Math.max(total - offset, 0)).toLocaleString(
+                  "en-US",
+                )}{" "}
+                on this page. Duplicates are collapsed — tick “Show mirror
+                listings” to see every portal&apos;s copy.
               </p>
             ) : null}
 

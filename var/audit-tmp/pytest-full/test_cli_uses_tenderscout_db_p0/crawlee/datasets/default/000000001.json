@@ -1,0 +1,14 @@
+{
+  "adapter": "ppra_epms",
+  "source": "PPRA EPMS",
+  "status": "ok",
+  "found": 100,
+  "created": 100,
+  "updated": 0,
+  "unchanged": 0,
+  "failed": 0,
+  "enriched": 0,
+  "detail_failures": 0,
+  "errors": [],
+  "alert": false
+}

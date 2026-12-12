@@ -1,0 +1,11 @@
+{
+  "sequence_counter": 2,
+  "forefront_sequence_counter": 0,
+  "forefront_requests": {},
+  "regular_requests": {},
+  "in_progress_requests": [],
+  "handled_requests": [
+    "source:ppra_epms",
+    "source:kppra_active_tenders"
+  ]
+}

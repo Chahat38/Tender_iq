@@ -18,6 +18,8 @@ from http_client import PoliteClient
 from models import NormalizedOpportunity, RawListing
 from taxonomy import enrich_taxonomy
 
+from .detail_generic import generic_skip_reason, normalize_generic_detail, shared_urls
+
 if TYPE_CHECKING:
     from storage import Storage
 
@@ -211,6 +213,24 @@ class SourceAdapter(ABC):
             listing.model_dump(exclude={"source_url", "source_name"})
         )
 
+    def generic_detail(
+        self, raw: RawListing, listing: NormalizedOpportunity
+    ) -> NormalizedOpportunity:
+        """Fetch ``raw.url`` and read it with the generic extractor.
+
+        Only called for adapters without their own detail parser (see
+        :func:`~adapters.base.SourceAdapter.run`). The listing supplies
+        identity and the title, so the result can be merged safely.
+        """
+        html = self.get_html(raw.url)
+        return normalize_generic_detail(
+            html,
+            source_url=raw.url,
+            source_name=self.source_name,
+            external_id=raw.external_id,
+            title=listing.title,
+        )
+
     def enrich_listing(self, raw: RawListing) -> NormalizedOpportunity | None:
         """Fetch and parse the detail page for one listing raw.
 
@@ -231,6 +251,7 @@ class SourceAdapter(ABC):
         *,
         enrich_details: bool = False,
         enrich_limit: int | None = None,
+        generic_detail: bool = False,
     ) -> RunResult:
         """Fetch, normalize and (optionally) store all current listings.
 
@@ -245,6 +266,15 @@ class SourceAdapter(ABC):
         ``enrich_limit`` caps how many detail pages are fetched per run
         (e.g. for bounded demo/CI enrichment); listings beyond the cap
         are still stored with listing-level data.
+
+        ``generic_detail=True`` is the opt-in for adapters **without**
+        their own detail parser (see :mod:`adapters.detail_generic`):
+        each listing's own URL is fetched and read for a description and
+        document links. It shares ``enrich_limit`` with the adapter's own
+        enrichment, skips listing pages/documents/the site root, and
+        never runs in offline mode. An adapter with a real
+        ``fetch_opportunity`` keeps using it, and ``generic_detail`` alone
+        does not enable that parser.
 
         Other errors are isolated per listing too: one bad listing is
         logged and counted in ``failed``/``errors`` without stopping the
@@ -266,7 +296,9 @@ class SourceAdapter(ABC):
                 self.source_name, type(self).__name__
             )
 
-        enrich = enrich_details and self.supports_detail_enrichment()
+        own_detail = enrich_details and self.supports_detail_enrichment()
+        generic = generic_detail and not self.supports_detail_enrichment()
+        detail_urls = shared_urls(listings) if generic else frozenset()
         detail_fetches = 0
         for raw in listings:
             result.found += 1
@@ -276,11 +308,28 @@ class SourceAdapter(ABC):
                 if documents:
                     merged_urls = dict.fromkeys([*normalized.document_urls, *documents])
                     normalized.document_urls = list(merged_urls)
-                if enrich:
+                skip_reason = (
+                    generic_skip_reason(
+                        raw.url, detail_urls, offline=self.offline
+                    )
+                    if generic
+                    else None
+                )
+                if skip_reason is not None:
+                    logger.debug(
+                        "generic detail skipped for %s: %s",
+                        raw.external_id,
+                        skip_reason,
+                    )
+                elif own_detail or generic:
                     if enrich_limit is None or detail_fetches < enrich_limit:
                         detail_fetches += 1
                         try:
-                            detail = self.enrich_listing(raw)
+                            detail = (
+                                self.enrich_listing(raw)
+                                if own_detail
+                                else self.generic_detail(raw, normalized)
+                            )
                             if detail is not None:
                                 merged = self.merge_listing_with_detail(normalized, detail)
                                 if self._detail_added_data(merged, normalized):

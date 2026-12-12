@@ -1,0 +1,8 @@
+{
+  "adapter": "ppra_epms",
+  "status": "cancelled",
+  "errors": [
+    "cancelled by operator; worker process terminated"
+  ],
+  "exitcode": 1
+}

@@ -20,6 +20,8 @@ __pycache__/
 collector/logs/
 var/*.log
 var/*.tenderscout
+# Crawlee request queue/state for scripts/crawl_with_crawlee.py
+var/crawlee/
 screenshots/
 frontend/tsconfig.tsbuildinfo
 

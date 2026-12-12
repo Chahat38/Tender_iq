@@ -5,6 +5,7 @@ import { formatDateTime } from "../utils/format";
 
 const STATUS_STYLES: Record<string, string> = {
   Active: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300",
+  "No data": "border-slate-600/60 bg-slate-800/60 text-slate-300",
   "Login Required": "border-amber-500/40 bg-amber-500/10 text-amber-300",
   Restricted: "border-rose-500/40 bg-rose-500/10 text-rose-200",
   Failed: "border-rose-500/40 bg-rose-500/10 text-rose-200",
@@ -38,7 +39,10 @@ function sourceStatus(source: Source): string {
   if (source.last_status === "failed" || (source.consecutive_failures ?? 0) > 0) {
     return "Failed";
   }
-  if (source.last_status === "ok") return "Active";
+  if (source.last_status === "ok") {
+    // A successful run that stored nothing is not an active source.
+    return source.opportunity_count > 0 ? "Active" : "No data";
+  }
   return "Not Tested";
 }
 
@@ -50,8 +54,10 @@ function SourceCard({ source }: { source: Source }) {
         <h3 className="font-semibold text-slate-100">{source.name}</h3>
         <StatusTag status={status} />
       </div>
-      <p className="mt-1.5 font-mono text-[11px] text-slate-500">
-        {source.adapter_type}
+      <p className="mt-1.5 text-[11px] text-slate-500">
+        {source.source_kind === "corporate"
+          ? "State-owned company portal"
+          : "Government portal"}
       </p>
       <div className="mt-3 grid grid-cols-2 gap-2 border-t border-slate-800 pt-3 text-xs text-slate-400">
         <div>
@@ -79,8 +85,8 @@ function SourceCard({ source }: { source: Source }) {
         </p>
       ) : null}
       {source.last_error ? (
-        <p className="mt-2 line-clamp-2 text-[11px] text-rose-300/80">
-          Last error: {source.last_error}
+        <p className="mt-2 text-[11px] text-rose-300/80">
+          The last crawl did not finish. It will try again on the next run.
         </p>
       ) : null}
     </div>

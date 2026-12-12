@@ -39,8 +39,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 #: Indexed text columns of ``opportunities``, in FTS5 column order.
-#: ``description`` is column index 2 (used for snippet()).
-_INDEXED_COLUMNS = ("title", "organization", "description", "category", "location")
+#: ``description`` is column index 1 (used for snippet()). The buyer
+#: (organization) is deliberately absent: the keyword box must never
+#: match a tender because of who buys it.
+_INDEXED_COLUMNS = (
+    "title",
+    "description",
+    "category",
+    "location",
+    "reference_number",
+)
+
+#: bm25 weights, one per indexed column: a title hit outranks a
+#: description hit, and an exact reference number ranks first of all.
+_BM25_WEIGHTS = (10.0, 1.0, 2.0, 1.0, 10.0)
 
 #: Maximum number of tokens taken from one user query.
 _QUERY_MAX_TOKENS = 12
@@ -57,10 +69,10 @@ _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 _FTS_SCHEMA = """
 CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
     title,
-    organization,
     description,
     category,
     location,
+    reference_number,
     content='opportunities',
     content_rowid='id',
     tokenize='unicode61 remove_diacritics 1'
@@ -68,22 +80,22 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
 
 CREATE TRIGGER IF NOT EXISTS opportunities_fts_insert
 AFTER INSERT ON opportunities BEGIN
-    INSERT INTO search_fts (rowid, title, organization, description, category, location)
-    VALUES (new.id, new.title, new.organization, new.description, new.category, new.location);
+    INSERT INTO search_fts (rowid, title, description, category, location, reference_number)
+    VALUES (new.id, new.title, new.description, new.category, new.location, new.reference_number);
 END;
 
 CREATE TRIGGER IF NOT EXISTS opportunities_fts_update
-AFTER UPDATE OF title, organization, description, category, location ON opportunities BEGIN
-    INSERT INTO search_fts (search_fts, rowid, title, organization, description, category, location)
-    VALUES ('delete', old.id, old.title, old.organization, old.description, old.category, old.location);
-    INSERT INTO search_fts (rowid, title, organization, description, category, location)
-    VALUES (new.id, new.title, new.organization, new.description, new.category, new.location);
+AFTER UPDATE OF title, description, category, location, reference_number ON opportunities BEGIN
+    INSERT INTO search_fts (search_fts, rowid, title, description, category, location, reference_number)
+    VALUES ('delete', old.id, old.title, old.description, old.category, old.location, old.reference_number);
+    INSERT INTO search_fts (rowid, title, description, category, location, reference_number)
+    VALUES (new.id, new.title, new.description, new.category, new.location, new.reference_number);
 END;
 
 CREATE TRIGGER IF NOT EXISTS opportunities_fts_delete
 AFTER DELETE ON opportunities BEGIN
-    INSERT INTO search_fts (search_fts, rowid, title, organization, description, category, location)
-    VALUES ('delete', old.id, old.title, old.organization, old.description, old.category, old.location);
+    INSERT INTO search_fts (search_fts, rowid, title, description, category, location, reference_number)
+    VALUES ('delete', old.id, old.title, old.description, old.category, old.location, old.reference_number);
 END;
 """
 
@@ -91,13 +103,15 @@ _ROW_SQL = f"""
 SELECT o.id, o.external_id, o.source_id, o.title, o.organization,
        o.deadline, o.location, o.category, o.procurement_type,
        o.reference_number, o.source_url,
-       bm25(search_fts) AS fts_rank,
+       bm25(search_fts, {', '.join(str(w) for w in _BM25_WEIGHTS)}) AS fts_rank,
+       CASE WHEN replace(upper(coalesce(o.reference_number, '')), ' ', '') = ?
+            THEN 0 ELSE 1 END AS exact_ref,
        snippet(search_fts, {_INDEXED_COLUMNS.index("description")}, '[', ']', '...', 12)
            AS snippet_text
   FROM search_fts
   JOIN opportunities AS o ON o.id = search_fts.rowid
  WHERE search_fts MATCH ?
- ORDER BY fts_rank
+ ORDER BY exact_ref ASC, fts_rank
  LIMIT ? OFFSET ?
 """
 
@@ -231,6 +245,11 @@ def _fts_query_from(user_query: str) -> str | None:
     return " ".join(parts)
 
 
+def normalize_reference(value: str) -> str:
+    """Uppercase, space-collapsed form used for exact reference matching."""
+    return " ".join((value or "").upper().split())
+
+
 def match_query(user_query: str) -> str | None:
     """Strict FTS5 match expression for free user text.
 
@@ -274,9 +293,28 @@ class SearchIndex:
             self.rebuild()
 
     def _create_schema(self) -> None:
-        """Create the virtual table and sync triggers if missing."""
+        """Create the virtual table and sync triggers if missing.
+
+        Databases created by the older five-column index (which included
+        the buyer) are migrated: the triggers and table are dropped and
+        rebuilt from the content table, which also fills the new
+        ``reference_number`` column.
+        """
+        existing = [
+            row["name"] for row in self.conn.execute("PRAGMA table_info(search_fts)")
+        ]
+        if existing and tuple(existing) != _INDEXED_COLUMNS:
+            self.conn.executescript(
+                "DROP TRIGGER IF EXISTS opportunities_fts_insert;"
+                "DROP TRIGGER IF EXISTS opportunities_fts_update;"
+                "DROP TRIGGER IF EXISTS opportunities_fts_delete;"
+                "DROP TABLE IF EXISTS search_fts;"
+            )
+            self.conn.commit()
         self.conn.executescript(_FTS_SCHEMA)
         self.conn.commit()
+        if self.storage.count_opportunities() > 0 and self.indexed_doc_count() == 0:
+            self.rebuild()
 
     # ------------------------------------------------------------------
     # indexing
@@ -372,7 +410,7 @@ class SearchIndex:
         limit = min(limit, _RESULT_LIMIT_MAX)
         if limit == 0:
             return []
-        params: list[object] = [fts_query]
+        params: list[object] = [normalize_reference(user_query), fts_query]
         if exclude_expired is not None:
             params.append(exclude_expired.isoformat())
         params.extend(filter_params)

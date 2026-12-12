@@ -22,6 +22,7 @@ in that case, and existing adapter-supplied values are never overwritten.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Iterable
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -904,6 +905,262 @@ def enrich_taxonomy(opportunity: "NormalizedOpportunity") -> "NormalizedOpportun
     if not changes:
         return opportunity
     return opportunity.model_copy(update=changes)
+
+
+# ---------------------------------------------------------------------------
+# Subject-based industry classification (A4)
+# ---------------------------------------------------------------------------
+#
+# The sector is decided by what is being bought (title + items/scope +
+# description), never by who buys it. An IT purchase by a health programme
+# is IT & Telecom; a vehicle repair for a telecom company is Transport.
+# Every rule lives here as data so a correction is a one-line change and
+# ``classify_sector`` stays the only place that applies it.
+
+#: IT include rules: (weight, pattern). Strong, unambiguous IT subjects
+#: carry weight 3; supporting words carry weight 2 so a generic sentence
+#: alone cannot win.
+_IT_INCLUDE_RULES: tuple[tuple[int, str], ...] = tuple(
+    (weight, pattern)
+    for weight, pattern in (
+        (3, r"\bsoftware\b"),
+        (3, r"\bsoftware development\b|\bsource code\b"),
+        (3, r"\bwebsite\b|\bweb portal\b|\bweb application\b|\bmobile app\b"),
+        (3, r"\bdata cent(?:er|re)\b|\bcloud (?:services|computing)\b"),
+        (3, r"\bcyber ?security\b|\bcyber security\b|\bpenetration test\b"),
+        (3, r"\bnetwork (?:equipment|switches?|routers?|firewall)\b"),
+        (3, r"\bfibre optic\b|\bfiber optic\b|\bbroadband\b|\btelecom\b"),
+        (3, r"\bsatellite\b|\bvideo conferencing\b|\bsms gateway\b"),
+        (3, r"\bmessaging platform\b|\bhelpdesk\b|\bit support\b"),
+        (3, r"\bgeographic information system\b|\brecords management\b"),
+        (3, r"\belectronic security system\b"),
+        (3, r"\bservers?\b|\bstorage (?:area|array|system)\b|\bdata storage\b"),
+        (3, r"\bcomputers?\b|\blaptops?\b|\bdesktops?\b|\bworkstations?\b"),
+        (3, r"\bcctv\b|\baccess control system\b|\bvideo surveillance\b"),
+        (3, r"\benterprise resource planning\b|\berp system\b|\berp software\b"),
+        (3, r"\bit (?:consulting|consultancy|audit|training)\b"),
+        (2, r"\binformation technology\b|\bict (?:services|equipment|infrastructure)\b"),
+        (2, r"\bprinters?\b|\bscanners?\b|\bphotocopiers?\b"),
+        (2, r"\bnetworking\b|\bnetwork infrastructure\b|\bwide area network\b"),
+        (2, r"\bdomain name\b|\bhosting\b|\bemail server\b"),
+        (2, r"\bdatabase\b|\bdata entry\b|\bdigitisation\b|\bdigitization\b"),
+        (2, r"\bgis\b|\bmis\b|\bdashboard\b|\bapi integration\b"),
+        (2, r"\bmobile phones?\b|\bsmartphones?\b|\btablets?\b"),
+        (2, r"\bups\b|\buninterruptible power supply\b"),
+        (2, r"\bit equipment\b|\bit hardware\b|\bit infrastructure\b"),
+    )
+)
+
+#: IT exclusion rules: subjects that are explicitly NOT IT & Telecom even
+#: when a weak IT word appears nearby. Each hit cancels 4 points, so a
+#: single strong IT subject still wins (IT bought by a hospital stays IT),
+#: while a vehicle/construction/furniture subject cannot.
+_IT_EXCLUDE_RULES: tuple[str, ...] = (
+    r"\btyres?\b|\btires?\b",
+    r"\bvehicles?\b|\bbuses?\b|\btrucks?\b|\bcars?\b|\bmotorcycles?\b",
+    r"\bvehicle (?:repair|maintenance|servicing)\b",
+    r"\bconstruction\b|\bcivil works?\b|\bboundary walls?\b",
+    r"\broads?\b|\bhighways?\b|\bbridges?\b|\bculverts?\b",
+    r"\bbuildings?\b|\brenovation\b|\brehabilitation\b",
+    r"\bfurniture\b|\bchairs?\b|\btables?\b|\bcupboards?\b",
+    r"\bstationery\b|\btoner\b|\bcartridges?\b",
+    r"\bcomputer stationery\b|\bprinter toner\b",
+    r"\bgenerators?\b|\btransformers?\b|\belectrical works?\b",
+    r"\bsolar\b|\bstreet lights?\b|\benergy\b",
+    r"\bmedical\b|\bmedicines?\b|\bhospitals?\b|\blaborator\w*\b",
+    r"\badvocacy\b|\bcampaigns?\b|\bcommunication campaign\b",
+    r"\bmedia\b|\badvertis\w*\b|\bpublicity\b",
+    r"\bhardware material\b",
+    r"\bnetwork of roads?\b",
+    r"\bsecurity guards?\b|\bwatchmen?\b",
+    r"\birrigation\b|\bwater supply\b|\bsewerage\b",
+)
+
+#: Include rules for the other industries, scored 2 per distinct match.
+#: Words are specific enough that a passing mention does not decide.
+_OTHER_INDUSTRY_RULES: dict[str, tuple[str, ...]] = {
+    "Health & Medical": (
+        r"\bmedical\b", r"\bmedicines?\b", r"\bhospitals?\b", r"\bsurgical\b",
+        r"\bvaccines?\b", r"\bambulances?\b", r"\bdental\b", r"\bpharmaceutical\w*\b",
+        r"\blaboratory\b", r"\bhealth\b",
+    ),
+    "Construction & Works": (
+        r"\bconstruction\b", r"\bcivil works?\b", r"\bbuildings?\b", r"\broads?\b",
+        r"\bbridges?\b", r"\bculverts?\b", r"\brenovation\b", r"\brehabilitation\b",
+        r"\bboundary walls?\b", r"\bpavements?\b", r"\bplazas?\b", r"\btowers?\b",
+    ),
+    "Transport & Vehicles": (
+        r"\bvehicles?\b", r"\bbuses?\b", r"\btrucks?\b", r"\bcars?\b",
+        r"\bmotorcycles?\b", r"\bfleet\b", r"\btransport\b", r"\btyres?\b",
+        r"\btires?\b", r"\baviation\b", r"\bairports?\b",
+    ),
+    "Energy & Power": (
+        r"\belectricity\b", r"\belectrical\b", r"\bpower\b", r"\bsolar\b",
+        r"\bwind\b", r"\bturbines?\b", r"\btransformers?\b", r"\bgenerators?\b",
+        r"\bgrid\b", r"\benergy\b", r"\bpetroleum\b", r"\bdiesel\b",
+    ),
+    "Water & Sanitation": (
+        r"\bwater supply\b", r"\bwater\b", r"\bsewerage\b", r"\bsanitation\b",
+        r"\bdrainage\b", r"\btube ?wells?\b", r"\birrigation\b", r"\bcanals?\b",
+    ),
+    "Education & Training": (
+        r"\beducation\b", r"\bschools?\b", r"\bcolleges?\b", r"\buniversit\w*\b",
+        r"\bbooks?\b", r"\bscholarships?\b", r"\bcurriculum\b", r"\bvocation\w*\b",
+    ),
+    "Agriculture & Livestock": (
+        r"\bagriculture\b", r"\bseeds?\b", r"\bfertilizers?\b", r"\bpesticides?\b",
+        r"\blivestock\b", r"\bveterinary\b", r"\bdairy\b", r"\bfisheries\b",
+    ),
+    "Defence & Security": (
+        r"\bdefence\b", r"\bdefense\b", r"\bammunition\b", r"\bweapons?\b",
+        r"\bpolice\b", r"\bmilitary\b",
+    ),
+    "Consulting & Professional Services": (
+        r"\bconsultancy\b", r"\bconsulting\b", r"\bconsultants?\b", r"\bfeasibility\b",
+        r"\bdesign\b", r"\bsurveys?\b", r"\bresearch\b", r"\baudit\b",
+    ),
+    "Office Supplies & Furniture": (
+        r"\bfurniture\b", r"\bstationery\b", r"\btoner\b", r"\bcartridges?\b",
+        r"\bchairs?\b", r"\btables?\b", r"\bcupboards?\b",
+    ),
+    "Machinery & Equipment": (
+        r"\bmachinery\b", r"\bmachines?\b", r"\btools?\b", r"\bpumps?\b",
+    ),
+    "Food & Catering": (
+        r"\bfood\b", r"\bcatering\b", r"\bkitchen\b", r"\brations?\b",
+        r"\bmeals?\b", r"\bgrocery\b",
+    ),
+    "Textiles & Uniforms": (
+        r"\btextile\b", r"\buniforms?\b", r"\bcloth\b", r"\bfabric\b",
+        r"\bgarments?\b",
+    ),
+    "Media & Advertising": (
+        r"\bmedia\b", r"\badvertising\b", r"\badvertisements?\b", r"\bpublicity\b",
+        r"\badvocacy\b", r"\bcampaigns?\b",
+    ),
+    "Real Estate & Facilities": (
+        r"\brent\b", r"\brental\b", r"\blease\b", r"\baccommodation\b",
+        r"\bhostel\b",
+    ),
+    "Financial Services": (
+        r"\binsurance\b", r"\bbanking\b", r"\bfinancial\b", r"\bloans?\b",
+    ),
+    "Environment & Climate": (
+        r"\benvironment\b", r"\bclimate\b", r"\bwildlife\b", r"\bforestry\b",
+        r"\bconservation\b",
+    ),
+    "Mining & Minerals": (
+        r"\bmining\b", r"\bmines?\b", r"\bminerals?\b", r"\bgeological\b",
+    ),
+}
+
+_IT_RULES = tuple(
+    (weight, re.compile(pattern, re.I)) for weight, pattern in _IT_INCLUDE_RULES
+)
+_IT_EXCLUSIONS = tuple(re.compile(pattern, re.I) for pattern in _IT_EXCLUDE_RULES)
+_OTHER_RULES: dict[str, tuple[re.Pattern[str], ...]] = {
+    label: tuple(re.compile(pattern, re.I) for pattern in patterns)
+    for label, patterns in _OTHER_INDUSTRY_RULES.items()
+}
+
+
+def _distinct_matches(patterns: Iterable[re.Pattern[str]], text: str) -> int:
+    return sum(1 for pattern in patterns if pattern.search(text))
+
+
+@dataclass(frozen=True)
+class SectorResult:
+    """One classification answer with its provenance and score."""
+
+    label: str
+    secondary: str | None
+    source: str
+    score: int
+
+
+def classify_sector(
+    *,
+    title: str | None = None,
+    items: str | None = None,
+    description: str | None = None,
+) -> SectorResult:
+    """Classify a tender by its subject (title + items + description).
+
+    The buyer is not a parameter on purpose: a telecom company buying
+    vehicles is Transport & Vehicles, and a hospital buying servers is
+    IT & Telecom. Returns ``Other`` when no rule is satisfied, with
+    ``source="rule"``. A rule-assigned label is always explainable by the
+    matched words, which is why the whole table is data at the top of
+    this section.
+    """
+    text = " ".join(part for part in (title, items, description) if part)
+    if not text.strip():
+        return SectorResult("Other", None, "rule", 0)
+
+    it_score = sum(
+        weight for weight, pattern in _IT_RULES if pattern.search(text)
+    )
+    if it_score:
+        # A strong IT subject (two clear terms, raw score >= 6) survives
+        # the word "hospital" or "school" in the buyer's programme name;
+        # a weak one (a single passing IT word) does not survive an
+        # explicit non-IT subject such as tyres or furniture.
+        veto = 1 if it_score >= 6 else 4
+        it_score -= veto * _distinct_matches(_IT_EXCLUSIONS, text)
+
+    scores: dict[str, int] = {"IT & Telecom": it_score}
+    for label, patterns in _OTHER_RULES.items():
+        matched = _distinct_matches(patterns, text)
+        if matched:
+            scores[label] = matched * 2
+
+    ordered = [label for label in SECTOR_LABELS if label in scores]
+    ordered.sort(key=lambda label: (-scores[label], SECTOR_LABELS.index(label)))
+    best = ordered[0] if ordered else None
+    if best is None or scores[best] < 2 or best == "Other":
+        return SectorResult("Other", None, "rule", 0)
+    second = next(
+        (
+            label
+            for label in ordered[1:]
+            if scores[label] >= 2 and scores[label] < scores[best] - 1
+        ),
+        None,
+    )
+    return SectorResult(best, second, "rule", scores[best])
+
+
+def reclassify(storage: Any) -> dict[str, int]:
+    """Re-run the subject classifier over every stored opportunity.
+
+    Writes ``sector``, the optional ``secondary_sector`` and
+    ``sector_source = "rule"``. A row whose sector was set by a user
+    correction (``sector_source = "user"``) is left alone, because a
+    correction always overrides the rule for that tender.
+    """
+    stats = {"updated": 0, "unchanged": 0, "user_kept": 0, "other": 0}
+    for row in storage.iter_taxonomy_rows():
+        if (row.get("sector_source") or "") == "user":
+            stats["user_kept"] += 1
+            continue
+        result = classify_sector(
+            title=row.get("title"), description=row.get("description")
+        )
+        if result.label == "Other":
+            stats["other"] += 1
+        values = {"sector": result.label, "sector_source": "rule"}
+        if result.secondary:
+            values["secondary_sector"] = result.secondary
+        if (
+            row.get("sector") == result.label
+            and (row.get("secondary_sector") or None) == result.secondary
+            and row.get("sector_source")
+        ):
+            stats["unchanged"] += 1
+            continue
+        storage.set_taxonomy(int(row["id"]), values)
+        stats["updated"] += 1
+    return stats
 
 
 def backfill(storage: Any) -> int:

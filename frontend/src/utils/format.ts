@@ -12,6 +12,60 @@ export interface DeadlineStatus {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+function nameKey(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+/**
+ * Split "Name (bracket)" at the bracket that opens the final group. A
+ * plain regex cannot do this when the bracket itself contains brackets,
+ * as in "Name (NBP) (Name (NBP))".
+ */
+function splitTrailingGroup(value: string): [string, string] | null {
+  let depth = 0;
+  for (let index = value.length - 1; index >= 0; index -= 1) {
+    const char = value[index];
+    if (char === ")") {
+      depth += 1;
+    } else if (char === "(") {
+      depth -= 1;
+      if (depth === 0) {
+        return [
+          value.slice(0, index).trim(),
+          value.slice(index + 1, -1).trim(),
+        ];
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Display form of a buyer name. Portals often repeat the name inside a
+ * trailing bracket ("HEC (HEC)") or pad it with extra spaces. The two
+ * halves are compared ignoring case and punctuation, so "Pakistan
+ * Railways (PAKISTAN RAILWAYS)" also collapses. The stored value is not
+ * changed; only the text on screen is.
+ */
+export function cleanBuyerName(value: string | null | undefined): string {
+  if (value === null || value === undefined) {
+    return "—";
+  }
+  let name = value.replace(/\s+/g, " ").trim();
+  for (;;) {
+    const split = splitTrailingGroup(name);
+    if (!split) {
+      break;
+    }
+    const [prefix, inner] = split;
+    if (!prefix || !nameKey(prefix) || nameKey(prefix) !== nameKey(inner)) {
+      break;
+    }
+    name = prefix;
+  }
+  return name || "—";
+}
+
 /**
  * Format a stored datetime for display.
  *
@@ -37,44 +91,10 @@ export function formatDateTime(iso: string | null | undefined): string {
     .trim();
 }
 
-/**
- * Classify a deadline relative to ``now`` (defaults to the real clock;
- * tests pass a fixed date). Missing or unparseable deadlines are
- * "muted", never inferred.
- */
-export function deadlineStatus(
+/** Milliseconds from ``now`` until ``deadline``; null if unusable. */
+function millisUntil(
   deadline: string | null | undefined,
-  now: Date = new Date(),
-): DeadlineStatus {
-  if (deadline === null || deadline === undefined || !deadline.trim()) {
-    return { label: "No deadline", tone: "muted" };
-  }
-  const at = Date.parse(deadline);
-  if (Number.isNaN(at)) {
-    return { label: "No deadline", tone: "muted" };
-  }
-  const diffMs = at - now.getTime();
-  if (diffMs < 0) {
-    return { label: "Closed", tone: "danger" };
-  }
-  const days = Math.ceil(diffMs / DAY_MS);
-  const unit = days === 1 ? "1 day" : `${days} days`;
-  return {
-    label: `${unit} left`,
-    tone: days <= 7 ? "warn" : "ok",
-  };
-}
-
-/**
- * Whole 24-hour periods until ``deadline`` (floored, so anything later
- * today is 0 and a deadline 25h away is 1). Returns null for
- * missing/unparseable dates and negative for past deadlines. Purely
- * presentational countdown data; unlike deadlineStatus it never rounds
- * a partial day up.
- */
-export function daysUntil(
-  deadline: string | null | undefined,
-  now: Date = new Date(),
+  now: Date,
 ): number | null {
   if (deadline === null || deadline === undefined || !deadline.trim()) {
     return null;
@@ -83,5 +103,70 @@ export function daysUntil(
   if (Number.isNaN(at)) {
     return null;
   }
-  return Math.floor((at - now.getTime()) / DAY_MS);
+  return at - now.getTime();
+}
+
+/**
+ * The one day-count rule for a deadline: whole 24-hour periods left,
+ * rounded up, so 1.4 days left counts as 2 days. This is the only place
+ * the rounding happens — ``deadlineStatus``, ``daysUntil`` and the
+ * countdown line in the detail view all read their number from here, so
+ * the badge can never say "2 days left" while the text says "1 day
+ * remaining".
+ *
+ * Returns null for a missing/unparseable date, 0 once the deadline has
+ * passed (a past deadline is reported separately by ``deadlineStatus``)
+ * and a positive count for a future one.
+ */
+export function daysLeft(
+  deadline: string | null | undefined,
+  now: Date = new Date(),
+): number | null {
+  const diffMs = millisUntil(deadline, now);
+  if (diffMs === null) {
+    return null;
+  }
+  return Math.max(0, Math.ceil(diffMs / DAY_MS));
+}
+
+/** True when the deadline is still in the future (0 ms left is "closed"). */
+function isOpen(diffMs: number): boolean {
+  return diffMs > 0;
+}
+
+/**
+ * Classify a deadline relative to ``now`` (defaults to the real clock;
+ * tests pass a fixed date). Missing or unparseable deadlines are
+ * "muted", never inferred. The day count comes from ``daysLeft``.
+ */
+export function deadlineStatus(
+  deadline: string | null | undefined,
+  now: Date = new Date(),
+): DeadlineStatus {
+  const diffMs = millisUntil(deadline, now);
+  if (diffMs === null) {
+    return { label: "No deadline", tone: "muted" };
+  }
+  if (!isOpen(diffMs)) {
+    return { label: "Closed", tone: "danger" };
+  }
+  const days = daysLeft(deadline, now) ?? 0;
+  const unit = days === 1 ? "1 day" : `${days} days`;
+  return {
+    label: `${unit} left`,
+    tone: days <= 7 ? "warn" : "ok",
+  };
+}
+
+/**
+ * The same day count as ``deadlineStatus``, exposed for the countdown
+ * text. 1.4 days away is 2, "later today" is 1 (not 0), and a deadline
+ * that has passed is 0 — negative days are never reported, the badge
+ * says "Closed" instead.
+ */
+export function daysUntil(
+  deadline: string | null | undefined,
+  now: Date = new Date(),
+): number | null {
+  return daysLeft(deadline, now);
 }

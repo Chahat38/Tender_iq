@@ -44,12 +44,15 @@ def add_opp(storage, external_id="e1", deadline=None, **overrides) -> int:
     )
 
 
-def add_profile(storage, user_id="u1", threshold=60) -> None:
+def add_profile(
+    storage, user_id="u1", threshold=60, exclude_words=None
+) -> None:
     now = utc_now_iso()
     storage.conn.execute(
-        "INSERT INTO profiles (id, user_id, plan, alert_threshold, created_at, "
-        "updated_at) VALUES (?, ?, 'free', ?, ?, ?)",
-        (user_id + "-p", user_id, threshold, now, now),
+        "INSERT INTO profiles (id, user_id, plan, alert_threshold, "
+        "exclude_words, created_at, updated_at) "
+        "VALUES (?, ?, 'free', ?, ?, ?, ?)",
+        (user_id + "-p", user_id, threshold, exclude_words, now, now),
     )
     storage.conn.commit()
 
@@ -80,6 +83,86 @@ def add_update(storage, opportunity_id, field="title", update_type="field_change
 
 def alert_types(storage, user_id="u1"):
     return [row["type"] for row in storage.list_alerts(user_id)]
+
+
+class TestExcludeWords:
+    def test_excluded_tender_raises_no_alert(self, storage) -> None:
+        opp = add_opp(storage, title="Supply of tyres")
+        add_profile(storage, "u1", exclude_words="tyres")
+        add_match(storage, opp, "u1", score=85)
+        alerts.run(storage, now=NOW)
+        assert "new_match" not in alert_types(storage)
+
+    def test_other_tender_still_alerts(self, storage) -> None:
+        opp = add_opp(storage, title="Supply of laptops")
+        add_profile(storage, "u1", exclude_words="tyres")
+        add_match(storage, opp, "u1", score=85)
+        alerts.run(storage, now=NOW)
+        assert "new_match" in alert_types(storage)
+
+    def test_buyer_name_is_never_read(self, storage) -> None:
+        opp = add_opp(
+            storage,
+            title="Supply of laptops",
+            organization="Tyres and Tubes Ltd",
+        )
+        add_profile(storage, "u1", exclude_words="tyres")
+        add_match(storage, opp, "u1", score=85)
+        alerts.run(storage, now=NOW)
+        assert "new_match" in alert_types(storage)
+
+
+class TestSavedFilters:
+    def test_saved_sector_skips_other_industries(self, storage) -> None:
+        opp = add_opp(storage, title="Supply of laptops", sector="Construction & Works")
+        add_profile(storage, "u1")
+        storage.save_profile_preferences("u1", sectors=["it & telecom"])
+        add_match(storage, opp, "u1", score=85)
+        alerts.run(storage, now=NOW)
+        assert "new_match" not in alert_types(storage)
+
+    def test_saved_sector_lets_a_match_through(self, storage) -> None:
+        opp = add_opp(storage, title="Supply of laptops", sector="IT & Telecom")
+        add_profile(storage, "u1")
+        storage.save_profile_preferences("u1", sectors=["it & telecom"])
+        add_match(storage, opp, "u1", score=85)
+        alerts.run(storage, now=NOW)
+        assert "new_match" in alert_types(storage)
+
+    def test_saved_source_ids(self, storage) -> None:
+        opp = add_opp(storage)
+        source_id = int(
+            storage.conn.execute(
+                "SELECT source_id FROM opportunities WHERE id = ?", (opp,)
+            ).fetchone()["source_id"]
+        )
+        add_profile(storage, "u1")
+        storage.save_profile_preferences("u1", source_ids=[source_id + 1])
+        add_match(storage, opp, "u1", score=85)
+        alerts.run(storage, now=NOW)
+        assert "new_match" not in alert_types(storage)
+
+        storage.save_profile_preferences("u1", source_ids=[source_id])
+        alerts.run(storage, now=NOW)
+        assert "new_match" in alert_types(storage)
+
+    def test_saved_buyer_matches_name(self, storage) -> None:
+        opp = add_opp(storage, organization="Higher Education Commission")
+        add_profile(storage, "u1")
+        storage.save_profile_preferences("u1", buyers=["education commission"])
+        add_match(storage, opp, "u1", score=85)
+        alerts.run(storage, now=NOW)
+        assert "new_match" in alert_types(storage)
+
+    def test_preferences_round_trip(self, storage) -> None:
+        storage.save_profile_preferences(
+            "u1", sectors=["Other"], source_ids=[2], buyers=["HEC"]
+        )
+        stored = storage.get_profile_preferences("u1")
+        assert stored["sectors"] == ["Other"]
+        assert stored["source_ids"] == [2]
+        assert stored["buyers"] == ["HEC"]
+        assert storage.get_profile_preferences("nobody")["sectors"] == []
 
 
 class TestNewMatch:

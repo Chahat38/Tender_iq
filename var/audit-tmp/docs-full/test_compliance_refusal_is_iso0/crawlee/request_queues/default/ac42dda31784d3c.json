@@ -1,0 +1,17 @@
+{
+  "unique_key": "source:fake",
+  "url": "https://fake.example/tenders",
+  "method": "GET",
+  "payload": null,
+  "headers": {},
+  "user_data": {
+    "__crawlee": {
+      "state": 4
+    },
+    "label": "source:fake"
+  },
+  "retry_count": 0,
+  "no_retry": false,
+  "loaded_url": null,
+  "handled_at": "2026-12-12 14:38:43.196622+00:00"
+}

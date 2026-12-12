@@ -126,6 +126,7 @@ def run_source(
     since: Any = None,
     enrich_details: bool = False,
     enrich_limit: int | None = None,
+    generic_detail: bool = False,
     notifier: Notifier | None = None,
     registry_spec: Any = None,
 ) -> dict[str, Any]:
@@ -151,9 +152,17 @@ def run_source(
         raise ValueError(f"unknown source id {source_id}")
     enforce_compliance(source_row)
 
+    # ``generic_detail`` is passed only when True: an adapter (or a test
+    # double) with the older ``run`` signature must keep working.
+    run_options: dict[str, Any] = {}
+    if generic_detail:
+        run_options["generic_detail"] = True
     result = adapter.run(
-        storage=storage, since=since, enrich_details=enrich_details,
+        storage=storage,
+        since=since,
+        enrich_details=enrich_details,
         enrich_limit=enrich_limit,
+        **run_options,
     )
     finished_at = utc_now_iso()
     error_message = "; ".join(result.errors) or None

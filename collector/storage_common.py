@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
+from urllib.parse import urlsplit, urlunsplit
 
 from models import NormalizedOpportunity
 
@@ -61,6 +62,151 @@ def filename_from_url(url: str) -> str | None:
     """Best-effort filename extracted from a document URL."""
     name = url.rstrip("/").rsplit("/", 1)[-1]
     return name or None
+
+
+def normalize_document_url(url: str) -> str:
+    """Return the comparison key for a document URL.
+
+    Two spellings of the same document must match when the document
+    list is synced, otherwise a re-collected listing would delete a row
+    that still holds the downloaded file. Only the parts that never
+    change identity are normalised:
+
+    * scheme and host are lower-cased (``HTTP://Example.ORG`` ==
+      ``http://example.org``),
+    * an empty path becomes ``/`` and one trailing slash is dropped
+      (``/boq.pdf/`` == ``/boq.pdf``),
+    * the fragment is dropped (``#page=2`` is a client-side view).
+
+    The query string is kept verbatim: on several portals the query IS
+    the document (``/pdf?file=...``), so dropping or reordering it
+    would merge different files.
+    """
+    text = (url or "").strip()
+    if not text:
+        return ""
+    try:
+        parts = urlsplit(text)
+    except ValueError:  # pragma: no cover - malformed input
+        return text
+    path = parts.path or "/"
+    if len(path) > 1 and path.endswith("/"):
+        path = path[:-1]
+    return urlunsplit(
+        (
+            parts.scheme.lower(),
+            parts.netloc.lower(),
+            path,
+            parts.query,
+            "",
+        )
+    )
+
+
+def plan_document_sync(
+    stored: Iterable[tuple[int, str]], incoming: Iterable[str]
+) -> dict[str, Any]:
+    """Decide which document rows to insert and which to delete.
+
+    ``stored`` is ``(row_id, url)`` for the rows currently attached to
+    one opportunity, ``incoming`` the normalized URL list of the latest
+    collection. Rules (both storage backends share them):
+
+    * an incoming URL that matches a stored row by
+      :func:`normalize_document_url` keeps that row untouched - its
+      ``content_hash``, ``storage_path``, ``fetched_at`` and extracted
+      text survive;
+    * an incoming URL with no match is inserted;
+    * a stored row is deleted only when its URL is not in the incoming
+      list;
+    * an empty (or all-blank) incoming list deletes nothing: listing-only
+      adapters and detail pages without links must never wipe documents
+      the collector already downloaded. Disk files are never touched.
+
+    Returns ``{"insert": [url, ...], "delete": [row_id, ...],
+    "removed": [url, ...]}`` - ``removed`` is the deleted rows' URLs, in
+    stored order, for the caller's log line.
+    """
+    wanted: dict[str, str] = {}
+    for url in incoming:
+        text = (url or "").strip()
+        if not text:
+            continue
+        key = normalize_document_url(text)
+        if key and key not in wanted:
+            wanted[key] = text
+    rows = [(int(row_id), str(url)) for row_id, url in stored]
+    if not wanted:
+        return {"insert": [], "delete": [], "removed": []}
+
+    matched: set[int] = set()
+    insert: list[str] = []
+    matched_keys: set[str] = set()
+    for row_id, url in rows:
+        key = normalize_document_url(url)
+        if key in wanted and key not in matched_keys:
+            matched.add(row_id)
+            matched_keys.add(key)
+    for key, text in wanted.items():
+        if key not in matched_keys:
+            insert.append(text)
+    delete = [row_id for row_id, _ in rows if row_id not in matched]
+    removed = [url for row_id, url in rows if row_id not in matched]
+    return {"insert": insert, "delete": delete, "removed": removed}
+
+
+def sync_report(inserted: int, kept: int, removed: list[str]) -> dict[str, Any]:
+    """Shape the value ``_sync_documents`` returns to its caller."""
+    return {"added": inserted, "kept": kept, "removed": removed}
+
+
+def interleave_by_source(
+    rows: Iterable[Mapping[str, Any]],
+    limit: int = 0,
+    source_key: str = "source_name",
+    source_order: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Take one queued document per source in turn, until ``limit``.
+
+    ``rows`` must already be ordered per source (newest tender first).
+    A plain ``ORDER BY opportunity_id DESC`` let one source with the
+    highest ids fill the whole batch, so the older portals never left
+    the queue; taking round-robin means every source with work gets a
+    turn on every run.
+
+    Within a source the order is preserved. The sources themselves are
+    served in ``source_order`` when the caller supplies it (both
+    backends pass the ids from ``sources``, i.e. collection order, so
+    the first portal ever registered goes first); otherwise they keep
+    their first appearance in ``rows``. ``limit=0`` returns every row,
+    still interleaved. Rows whose source key is missing are grouped
+    under ``""`` so they are not lost.
+    """
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        item = dict(row)
+        key = str(item.get(source_key) or "")
+        buckets.setdefault(key, []).append(item)
+    if not buckets:
+        return []
+    if source_order is not None:
+        rank = {str(name): index for index, name in enumerate(source_order)}
+        keys = sorted(
+            buckets,
+            key=lambda key: (rank.get(key, len(rank)), key),
+        )
+    else:
+        keys = list(buckets)
+    ordered: list[dict[str, Any]] = []
+    depth = max(len(bucket) for bucket in buckets.values())
+    for index in range(depth):
+        for key in keys:
+            bucket = buckets[key]
+            if index < len(bucket):
+                ordered.append(bucket[index])
+                if limit and limit > 0 and len(ordered) >= limit:
+                    return ordered
+    return ordered
 
 
 def collect_changes(

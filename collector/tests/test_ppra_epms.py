@@ -171,6 +171,44 @@ class TestDetailPages:
         assert opportunity.published_at == datetime(2026, 10, 3, 0, 0, tzinfo=KARACHI_TZ)
         assert len(opportunity.document_urls) == 2
 
+    def test_normalize_detail_reads_the_description_block(self, adapter) -> None:
+        """A populated Description block is saved (fixture: live page)."""
+        raw = adapter.fetch_opportunity("TS0000082163E")
+        opportunity = adapter.normalize_detail(raw)
+        assert opportunity.description == (
+            "CCTV CAMERAS SYSTEM WITH COMPLETE ALLIED EQUIPMENTS/"
+            "ACCESSORIES WITH UPS AND BATTERIES"
+        )
+
+    def test_normalize_detail_description_is_none_when_absent(
+        self, adapter, detail_raw
+    ) -> None:
+        """The empty block in the goods fixture must not invent a value."""
+        assert adapter.normalize_detail(detail_raw).description is None
+
+    def test_merge_keeps_a_listing_snippet(self, adapter) -> None:
+        """Fill gaps only: the listing snippet wins over the detail text."""
+        detail = adapter.normalize_detail(
+            adapter.fetch_opportunity("TS0000082163E")
+        )
+        listing = detail.model_copy(
+            update={"description": "Listing snippet.", "document_urls": []}
+        )
+        merged = adapter.merge_listing_with_detail(listing, detail)
+        assert merged.description == "Listing snippet."
+
+    def test_merge_fills_a_missing_listing_description(self, adapter) -> None:
+        """A listing without a snippet takes the detail description."""
+        detail = adapter.normalize_detail(
+            adapter.fetch_opportunity("TS0000082163E")
+        )
+        listing = detail.model_copy(
+            update={"description": None, "document_urls": []}
+        )
+        merged = adapter.merge_listing_with_detail(listing, detail)
+        assert merged.description == detail.description
+        assert merged.description is not None
+
 
 class TestRunWithStorage:
     def test_run_offline_upserts_all_listings(self, adapter, tmp_path) -> None:

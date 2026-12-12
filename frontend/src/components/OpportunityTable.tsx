@@ -1,4 +1,5 @@
-import { formatDateTime } from "../utils/format";
+import type { DocumentPreview } from "../types";
+import { cleanBuyerName, formatDateTime } from "../utils/format";
 import { StatusBadge } from "./StatusBadge";
 
 /**
@@ -14,12 +15,117 @@ export interface TableRow {
   externalId: string;
   /** FTS5 snippet; only set for search hits. */
   snippet?: string | null;
+  /** The tender's page on the source portal (fallback link). */
+  sourceUrl?: string | null;
+  /** Up to three document links from the list API. */
+  documents?: DocumentPreview[];
+  /** Total documents; may be larger than `documents.length`. */
+  documentCount?: number;
 }
 
 interface OpportunityTableProps {
   rows: TableRow[];
   loading: boolean;
   onSelect: (id: number) => void;
+}
+
+/** Short button caption: the file's basename, capped so a row stays readable. */
+export function documentLabel(
+  document: DocumentPreview,
+  index: number,
+): string {
+  const name = (document.filename ?? "").trim();
+  const base = name.split(/[\\/]/).pop() ?? "";
+  const cleaned = base.replace(/\s+/g, " ").trim();
+  if (!cleaned) {
+    return `Document ${index + 1}`;
+  }
+  return cleaned.length > 26 ? `${cleaned.slice(0, 24)}…` : cleaned;
+}
+
+/** The tender's own page on the source portal. Always rendered when known. */
+function SourceLink({ row }: { row: TableRow }) {
+  if (!row.sourceUrl) {
+    return null;
+  }
+  return (
+    <a
+      href={row.sourceUrl}
+      target="_blank"
+      rel="noreferrer"
+      onClick={(event) => event.stopPropagation()}
+      title={row.sourceUrl}
+      className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-xs font-medium whitespace-nowrap text-slate-300 transition hover:border-sky-500/50 hover:bg-slate-800 hover:text-sky-300"
+    >
+      Tender page ↗
+    </a>
+  );
+}
+
+/**
+ * Documents column: the source link always comes first, then one button
+ * per document. Documents never replace the source link — a row with
+ * files shows both, a row without files shows only the source link.
+ */
+function RowDocuments({
+  row,
+  onSelect,
+}: {
+  row: TableRow;
+  onSelect: (id: number) => void;
+}) {
+  const documents = row.documents ?? [];
+  const total = Math.max(row.documentCount ?? 0, documents.length);
+  if (documents.length === 0) {
+    return row.sourceUrl ? (
+      <SourceLink row={row} />
+    ) : (
+      <span className="text-xs text-slate-500">—</span>
+    );
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <SourceLink row={row} />
+      {documents.map((document, index) => (
+        <a
+          key={`${document.url}-${index}`}
+          href={document.url}
+          target="_blank"
+          rel="noreferrer"
+          onClick={(event) => event.stopPropagation()}
+          title={document.filename ?? document.url}
+          className="inline-flex min-h-8 max-w-[190px] items-center gap-1 rounded-lg border border-slate-700 bg-slate-950/40 px-2.5 py-1 text-xs font-medium text-sky-300 transition hover:border-sky-500/50 hover:bg-slate-800 hover:text-sky-200"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            className="h-3.5 w-3.5 shrink-0"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+            <path d="M14 2v6h6" />
+          </svg>
+          <span className="truncate">{documentLabel(document, index)}</span>
+        </a>
+      ))}
+      {total > documents.length ? (
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            onSelect(row.id);
+          }}
+          className="inline-flex min-h-8 items-center rounded-lg border border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-400 transition hover:border-sky-500/50 hover:bg-slate-800 hover:text-sky-300"
+        >
+          +{total - documents.length} more
+        </button>
+      ) : null}
+    </div>
+  );
 }
 
 function SkeletonRows() {
@@ -74,8 +180,8 @@ export function OpportunityTable({
               <th scope="col" className="px-5 py-3 text-right">
                 Deadline
               </th>
-              <th scope="col" className="sr-only">
-                Open
+              <th scope="col" className="px-4 py-3">
+                Source &amp; documents
               </th>
             </tr>
           </thead>
@@ -105,7 +211,7 @@ export function OpportunityTable({
                   ) : null}
                 </td>
                 <td className="hidden px-4 py-4 align-top text-slate-300 md:table-cell">
-                  {row.organization ?? "—"}
+                  {cleanBuyerName(row.organization)}
                 </td>
                 <td className="px-5 py-4 text-right">
                   <div className="text-slate-300">
@@ -115,19 +221,8 @@ export function OpportunityTable({
                     <StatusBadge deadline={row.deadline} />
                   </div>
                 </td>
-                <td className="pr-4 text-slate-600 transition group-hover:text-sky-400">
-                  <svg
-                    viewBox="0 0 24 24"
-                    className="h-4 w-4"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="m9 18 6-6-6-6" />
-                  </svg>
+                <td className="px-4 py-4 align-top">
+                  <RowDocuments row={row} onSelect={onSelect} />
                 </td>
               </tr>
             ))}

@@ -476,6 +476,55 @@ class TestOpportunityQueryPost:
         assert [r["external_id"] for r in rows] == ["502"]
 
 
+class TestOpportunityListDocuments:
+    """The list row must carry its document links, not just the page URL."""
+
+    def test_list_row_exposes_documents_and_count(self, harness) -> None:
+        with_docs = harness.add(
+            external_id="601",
+            document_urls=[
+                "https://example.gov.pk/docs/boq.pdf",
+                "https://example.gov.pk/docs/specs.pdf",
+            ],
+        )
+        without_docs = harness.add(external_id="602", title="Tender with no files")
+
+        response = harness.client.get("/opportunities", params={"limit": 10})
+        assert response.status_code == 200
+        rows = {row["id"]: row for row in response.json()["opportunities"]}
+
+        assert rows[with_docs]["document_count"] == 2
+        assert [doc["url"] for doc in rows[with_docs]["documents"]] == [
+            "https://example.gov.pk/docs/boq.pdf",
+            "https://example.gov.pk/docs/specs.pdf",
+        ]
+        assert [doc["filename"] for doc in rows[with_docs]["documents"]] == [
+            "boq.pdf",
+            "specs.pdf",
+        ]
+        # The old contract is untouched: the page URL is still there.
+        assert rows[with_docs]["source_url"] == "https://example.gov.pk/tenders/123"
+
+        assert rows[without_docs]["documents"] == []
+        assert rows[without_docs]["document_count"] == 0
+
+    def test_list_preview_is_capped_at_three_but_count_is_total(
+        self, harness
+    ) -> None:
+        opportunity_id = harness.add(
+            external_id="603",
+            document_urls=[
+                f"https://example.gov.pk/docs/{index}.pdf" for index in range(5)
+            ],
+        )
+        rows = harness.client.get("/opportunities", params={"limit": 10}).json()[
+            "opportunities"
+        ]
+        row = next(item for item in rows if item["id"] == opportunity_id)
+        assert len(row["documents"]) == 3
+        assert row["document_count"] == 5
+
+
 class TestOpportunityDetail:
     def test_detail_includes_documents_and_updates(self, harness) -> None:
         opportunity_id = harness.add(
@@ -758,7 +807,17 @@ class TestReadOnly:
     #: The /ai/* endpoints take JSON bodies (POST) but are stateless
     #: compute - they never write to the database, so the read-only
     #: contract is unaffected (same carve-out as /opportunities/query).
-    _AI_POST_PATHS = {"/ai/analyze/{opportunity_id}", "/ai/dedup", "/ai/rfp"}
+    _AI_POST_PATHS = {
+        "/ai/analyze/{opportunity_id}",
+        "/ai/dedup",
+        "/ai/rfp",
+        # The one deliberate write: the product spec requires a
+        # user-submitted "wrong industry" correction.
+        "/opportunities/{opportunity_id}/sector-correction",
+    }
+
+    #: PUT preference routes write user settings, not opportunity data.
+    _PROFILE_PUT_PATHS = {"/profiles/{user_id}/preferences"}
 
     def test_no_write_methods_are_registered(self, harness) -> None:
         routes = {
@@ -768,7 +827,11 @@ class TestReadOnly:
         for path, methods in routes.items():
             if not path:
                 continue
-            if path in self._AI_POST_PATHS or path == "/opportunities/query":
+            if (
+                path in self._AI_POST_PATHS
+                or path in self._PROFILE_PUT_PATHS
+                or path == "/opportunities/query"
+            ):
                 continue
             assert not (methods & {"POST", "PUT", "PATCH", "DELETE"}), (
                 f"{path} must not accept mutating methods"
@@ -830,6 +893,105 @@ class TestSecurityHeaders:
         monkeypatch.setenv("TENDERSCOUT_RATE_LIMIT", "not-a-number")
         for _ in range(5):
             assert harness.client.get("/health").status_code == 200
+
+
+class TestDocumentFile:
+    def test_missing_stored_file_is_404(self, harness) -> None:
+        opp = harness.add(document_urls=["https://example.org/a.pdf"])
+        doc = harness.storage.get_documents(opp)[0]
+        response = harness.client.get(f"/documents/{doc['id']}/file")
+        assert response.status_code == 404
+
+    def test_stored_file_downloads(self, harness, tmp_path, monkeypatch) -> None:
+        opp = harness.add(document_urls=["https://example.org/a.pdf"])
+        doc = harness.storage.get_documents(opp)[0]
+        relative = "aa/test.pdf"
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"%PDF-1.4 test")
+        harness.storage.conn.execute(
+            "UPDATE opportunity_documents SET storage_path = ? WHERE id = ?",
+            (relative, doc["id"]),
+        )
+        harness.storage.conn.commit()
+        monkeypatch.setenv("TENDERSCOUT_DOCUMENTS_DIR", str(tmp_path))
+
+        response = harness.client.get(f"/documents/{doc['id']}/file")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("application/pdf")
+        assert response.content.startswith(b"%PDF")
+        detail = harness.client.get(f"/opportunities/{opp}").json()
+        assert detail["documents"][0]["stored"] is True
+
+    def test_row_without_file_is_not_marked_stored(
+        self, harness, tmp_path, monkeypatch
+    ) -> None:
+        opp = harness.add(document_urls=["https://example.org/a.pdf"])
+        doc = harness.storage.get_documents(opp)[0]
+        harness.storage.conn.execute(
+            "UPDATE opportunity_documents SET storage_path = ? WHERE id = ?",
+            ("aa/missing.pdf", doc["id"]),
+        )
+        harness.storage.conn.commit()
+        monkeypatch.setenv("TENDERSCOUT_DOCUMENTS_DIR", str(tmp_path))
+        detail = harness.client.get(f"/opportunities/{opp}").json()
+        assert detail["documents"][0]["stored"] is False
+
+
+class TestSectorCorrectionEndpoint:
+    def test_correction_applies_and_is_returned(self, harness) -> None:
+        opp_id = harness.add()
+        response = harness.client.post(
+            f"/opportunities/{opp_id}/sector-correction",
+            json={"user_id": "u1", "sector": "Health & Medical"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["sector"] == "Health & Medical"
+        assert body["sector_source"] == "user"
+        detail = harness.client.get(f"/opportunities/{opp_id}").json()
+        assert detail["sector"] == "Health & Medical"
+
+    def test_unknown_sector_is_422(self, harness) -> None:
+        opp_id = harness.add()
+        response = harness.client.post(
+            f"/opportunities/{opp_id}/sector-correction",
+            json={"user_id": "u1", "sector": "Space Mining"},
+        )
+        assert response.status_code == 422
+
+    def test_unknown_opportunity_is_404(self, harness) -> None:
+        response = harness.client.post(
+            "/opportunities/999/sector-correction",
+            json={"user_id": "u1", "sector": "Other"},
+        )
+        assert response.status_code == 404
+
+
+class TestPreferencesEndpoint:
+    def test_put_then_get_round_trip(self, harness) -> None:
+        response = harness.client.put(
+            "/profiles/u1/preferences",
+            json={
+                "sectors": ["it & telecom"],
+                "source_ids": [1, 2],
+                "buyers": ["HEC"],
+            },
+        )
+        assert response.status_code == 200
+        assert response.json()["sectors"] == ["it & telecom"]
+        stored = harness.client.get("/profiles/u1/preferences").json()
+        assert stored["source_ids"] == [1, 2]
+        assert stored["buyers"] == ["HEC"]
+
+    def test_empty_body_clears_preferences(self, harness) -> None:
+        harness.client.put(
+            "/profiles/u1/preferences", json={"sectors": ["other"]}
+        )
+        harness.client.put("/profiles/u1/preferences", json={})
+        stored = harness.client.get("/profiles/u1/preferences").json()
+        assert stored["sectors"] == []
+        assert stored["source_ids"] == []
 
 
 class TestAnalysisEndpoint:

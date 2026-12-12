@@ -1,0 +1,27 @@
+{
+  "statsId": 8,
+  "requestsFinished": 0,
+  "requestsFailed": 1,
+  "requestsRetries": 0,
+  "requestsFailedPerMinute": 0.0,
+  "requestsFinishedPerMinute": 0.0,
+  "requestMinDurationMillis": null,
+  "requestMaxDurationMillis": null,
+  "requestTotalFailedDurationMillis": 2173.0,
+  "requestTotalFinishedDurationMillis": 0.0,
+  "crawlerStartedAt": "2026-12-12T14:38:36.072253Z",
+  "crawlerLastStartTimestamp": "2026-12-12T14:38:36.072253Z",
+  "crawlerFinishedAt": "2026-12-12T14:38:38.251153Z",
+  "errors": {},
+  "retryErrors": {},
+  "requestsWithStatusCode": {},
+  "statsPersistedAt": "2026-12-12T14:38:38.251281Z",
+  "requestRetryHistogram": [
+    1
+  ],
+  "crawlerRuntimeMillis": "PT2.1789S",
+  "requestTotalDurationMillis": 2173.0,
+  "requestAvgFailedDurationMillis": 2173.0,
+  "requestAvgFinishedDurationMillis": null,
+  "requestsTotal": 1
+}

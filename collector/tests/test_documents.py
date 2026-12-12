@@ -101,6 +101,27 @@ def add_doc(storage, url: str, *, title: str = "Tender") -> int:
     return int(row["id"])
 
 
+class TestDocumentQueue:
+    def test_queue_filters_by_source_name(self, storage) -> None:
+        add_doc(storage, "https://example.org/a.pdf")
+        other = storage.get_or_create_source("Other Source", "OtherAdapter")
+        opp = NormalizedOpportunity(
+            external_id="other-1",
+            source_url="https://other.example.org/t",
+            source_name="Other Source",
+            title="Other tender",
+            deadline=DEADLINE,
+            document_urls=["https://other.example.org/b.pdf"],
+        )
+        storage.upsert_opportunity(opp, other)
+
+        assert len(storage.list_documents_needing_fetch()) == 2
+        queue = storage.list_documents_needing_fetch(source_name="Other Source")
+        assert [row["url"] for row in queue] == [
+            "https://other.example.org/b.pdf"
+        ]
+
+
 class TestHelpers:
     def test_sha256_and_relative_path(self) -> None:
         digest = documents.sha256_hex(b"abc")
@@ -155,7 +176,12 @@ class TestDownload:
         report = documents.download_documents(
             storage, documents_dir=tmp_path / "store", client=client
         )
-        assert report == {"downloaded": 1, "extracted": 1, "failed": 0}
+        assert {key: report[key] for key in ("downloaded", "extracted", "failed")} == {
+            "downloaded": 1,
+            "extracted": 1,
+            "failed": 0,
+        }
+        assert report["by_source"]["Doc Source"]["downloaded"] == 1
 
         row = storage.get_documents(1)[0]
         digest = documents.sha256_hex(pdf)
@@ -197,7 +223,11 @@ class TestDownload:
         report = documents.download_documents(
             storage, documents_dir=tmp_path, client=client
         )
-        assert report == {"downloaded": 0, "extracted": 0, "failed": 1}
+        assert {key: report[key] for key in ("downloaded", "extracted", "failed")} == {
+            "downloaded": 0,
+            "extracted": 0,
+            "failed": 1,
+        }
         row = storage.get_documents(1)[0]
         assert row["fetched_at"]  # attempted...
         assert row["storage_path"] is None  # ...but nothing stored
@@ -241,7 +271,11 @@ class TestDownload:
         report = documents.download_documents(
             storage, documents_dir=tmp_path, client=client
         )
-        assert report == {"downloaded": 1, "extracted": 0, "failed": 0}
+        assert {key: report[key] for key in ("downloaded", "extracted", "failed")} == {
+            "downloaded": 1,
+            "extracted": 0,
+            "failed": 0,
+        }
         row = storage.get_documents(1)[0]
         assert row["storage_path"]
         assert row["extracted_text"] is None
@@ -285,7 +319,7 @@ class TestCli:
         )
         out = capsys.readouterr().out
         assert code == 0
-        assert out.startswith("Documents: downloaded 2, extracted 1, failed 0")
+        assert out.startswith("Documents: downloaded 2, extracted 1")
         assert captured["limit"] == 7
         assert captured["documents_dir"] == str(tmp_path / "d")
 

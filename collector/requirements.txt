@@ -4,7 +4,10 @@ requests==2.32.3
 # option); the newer pair removes the noise (see pytest.ini).
 beautifulsoup4==4.15.0
 lxml==6.1.3
-pydantic==2.9.2
+# Crawlee 1.11 requires Pydantic >=2.11; FastAPI 0.115 supports it.
+# The Vercel runtime keeps its own pinned copy in the root
+# requirements.txt -- this pin only covers the collector environment.
+pydantic>=2.11,<3
 python-dateutil==2.9.0.post0
 pytest==8.3.3
 fastapi==0.115.10
@@ -15,6 +18,10 @@ httpx==0.28.1
 psycopg[binary]==3.2.3
 # RFP export (server-side DOCX generation).
 python-docx==1.1.2
+# Optional crawl orchestration (Apache-2.0). Used only by
+# scripts/crawl_with_crawlee.py; Crawlee schedules existing adapters and
+# never performs network I/O itself (PoliteClient stays the robots gate).
+crawlee==1.11.5
 # Tender document text extraction (OCR stays an optional later step).
 pypdf==5.1.0
 # Postgres grammar check for supabase/migrations (CI validates the

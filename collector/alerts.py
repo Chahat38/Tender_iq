@@ -27,9 +27,11 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from filters import parse_exclude
 from storage_common import utc_now_iso
 
 logger = logging.getLogger(__name__)
@@ -46,6 +48,42 @@ DEADLINE_WINDOW_DAYS = 3
 
 #: Cap on candidates pulled per user per type (bounded work per run).
 CANDIDATE_LIMIT = 500
+
+
+def _excluded(row: dict[str, Any], terms: list[str]) -> bool:
+    """True when an exclude term appears in title, description or category.
+
+    The buyer (organization) is never read, matching the API filter.
+    """
+    if not terms:
+        return False
+    text = " ".join(
+        str(row.get(field) or "")
+        for field in ("title", "description", "category")
+    )
+    return any(
+        re.search(rf"\b{re.escape(term)}\b", text, re.IGNORECASE)
+        for term in terms
+    )
+
+
+def _preference_match(row: dict[str, Any], prefs: dict[str, Any]) -> bool:
+    """True when a tender passes the user's saved industry/source/buyer filters.
+
+    An empty list means no preference of that kind, not "match nothing".
+    """
+    sectors = {str(item).lower() for item in prefs.get("sectors") or []}
+    if sectors and str(row.get("sector") or "").lower() not in sectors:
+        return False
+    source_ids = {int(item) for item in prefs.get("source_ids") or []}
+    if source_ids and int(row.get("source_id") or 0) not in source_ids:
+        return False
+    buyers = [str(item).lower() for item in prefs.get("buyers") or []]
+    if buyers:
+        name = str(row.get("organization") or "").lower()
+        if not any(buyer in name for buyer in buyers):
+            return False
+    return True
 
 
 def _parse_dt(value: Any) -> datetime | None:
@@ -81,11 +119,22 @@ def run(
     for profile in storage.list_profiles():
         user_id = str(profile["user_id"])
         threshold = int(profile.get("alert_threshold") or 60)
+        exclude_terms = parse_exclude(profile.get("exclude_words"))
+        getter = getattr(storage, "get_profile_preferences", None)
+        prefs = (
+            getter(user_id)
+            if callable(getter)
+            else {"sectors": [], "source_ids": [], "buyers": []}
+        )
 
         # 1. new_match: fresh, above-threshold relevance scores.
         for candidate in storage.list_match_alert_candidates(
             user_id, min_score=threshold, limit=limit
         ):
+            if _excluded(candidate, exclude_terms) or not _preference_match(
+                candidate, prefs
+            ):
+                continue
             reasons = _load_reasons(candidate.get("reasons"))
             body = f"Relevance {candidate['relevance_score']} ({candidate['level']})"
             if reasons:
@@ -109,6 +158,10 @@ def run(
 
         # 2. deadline_approaching: inside the window (future only).
         for candidate in watchlist:
+            if _excluded(candidate, exclude_terms) or not _preference_match(
+                candidate, prefs
+            ):
+                continue
             deadline = _parse_dt(candidate.get("deadline"))
             if deadline is None or not (now < deadline <= window_end):
                 continue
@@ -138,6 +191,10 @@ def run(
             exclude_field="document_urls",
             limit=limit,
         ):
+            if _excluded(candidate, exclude_terms) or not _preference_match(
+                candidate, prefs
+            ):
+                continue
             if storage.insert_alert(
                 user_id=user_id,
                 opportunity_id=int(candidate["id"]),
@@ -158,6 +215,10 @@ def run(
             field="document_urls",
             limit=limit,
         ):
+            if _excluded(candidate, exclude_terms) or not _preference_match(
+                candidate, prefs
+            ):
+                continue
             if storage.insert_alert(
                 user_id=user_id,
                 opportunity_id=int(candidate["id"]),

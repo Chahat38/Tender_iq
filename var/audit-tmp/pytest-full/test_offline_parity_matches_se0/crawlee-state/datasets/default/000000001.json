@@ -1,0 +1,61 @@
+{
+  "adapter": "ppra_epms",
+  "source": "PPRA EPMS",
+  "status": "ok",
+  "found": 100,
+  "created": 0,
+  "updated": 0,
+  "unchanged": 100,
+  "failed": 0,
+  "enriched": 0,
+  "detail_failures": 0,
+  "errors": [],
+  "alert": false,
+  "post": {
+    "ok": true,
+    "stages": [
+      {
+        "stage": "dedup",
+        "status": "ok",
+        "report": {
+          "examined": 102,
+          "candidate_pairs": 0,
+          "scored": 0,
+          "merged": 0,
+          "queued": 0
+        }
+      },
+      {
+        "stage": "ai",
+        "status": "ok",
+        "report": {
+          "analyzed": 102,
+          "llm": 0,
+          "deterministic": 102,
+          "failed": 0
+        }
+      },
+      {
+        "stage": "alerts",
+        "status": "ok",
+        "report": {
+          "new_match": 1,
+          "deadline_approaching": 1,
+          "opportunity_updated": 0,
+          "corrigendum": 0,
+          "total": 2
+        }
+      },
+      {
+        "stage": "prune_expired",
+        "status": "ok",
+        "report": {
+          "removed": 101,
+          "indexed": 1,
+          "index_error": null
+        }
+      }
+    ],
+    "index_warning": null
+  }
+}

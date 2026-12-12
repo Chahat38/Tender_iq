@@ -10,6 +10,7 @@ Separation rules enforced here:
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -17,6 +18,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from filters import (
+    escape_like,
+    parse_exclude,
+    sqlite_exclude_predicates,
+    sqlite_status_predicates,
+)
 from models import NormalizedOpportunity
 from search import match_query
 from storage_common import (
@@ -25,11 +32,22 @@ from storage_common import (
     collect_changes,
     db_value as _db_value,
     filename_from_url as _filename_from_url,
+    interleave_by_source,
+    plan_document_sync,
+    sync_report,
     utc_now_iso,
 )
 
 if TYPE_CHECKING:
     from storage_postgres import PostgresStorage
+
+logger = logging.getLogger(__name__)
+
+#: How many queued rows the document queue reads per requested slot so
+#: the per-source interleave can fill the batch from every portal.
+#: ``var/tenderscout.db`` tops out at 13 sources; the cap keeps the read
+#: bounded if a queue ever holds far more sources than that.
+_QUEUE_SOURCE_FANOUT = 50
 
 __all__ = [
     "NULL_DEADLINE_FILTER",
@@ -70,6 +88,8 @@ CREATE TABLE IF NOT EXISTS opportunities (
     province TEXT,
     category TEXT,
     sector TEXT,
+    secondary_sector TEXT,
+    sector_source TEXT,
     department TEXT,
     procurement_type TEXT,
     content_hash TEXT NOT NULL,
@@ -95,6 +115,12 @@ CREATE TABLE IF NOT EXISTS opportunity_documents (
     fetched_at TEXT,
     extracted_text TEXT,
     extracted_at TEXT,
+    extraction_method TEXT,
+    extraction_status TEXT,
+    page_count INTEGER,
+    ocr_pages INTEGER,
+    ocr_confidence REAL,
+    page_texts TEXT,
     UNIQUE (opportunity_id, url)
 );
 
@@ -107,6 +133,36 @@ CREATE TABLE IF NOT EXISTS opportunity_requirements (
     origin TEXT NOT NULL DEFAULT 'source',
     created_at TEXT NOT NULL,
     UNIQUE (opportunity_id, label)
+);
+
+CREATE TABLE IF NOT EXISTS profile_preferences (
+    user_id TEXT PRIMARY KEY,
+    sectors TEXT,
+    source_ids TEXT,
+    buyers TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sector_corrections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    opportunity_id INTEGER NOT NULL REFERENCES opportunities(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
+    old_sector TEXT,
+    new_sector TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS opportunity_field_provenance (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    opportunity_id INTEGER NOT NULL REFERENCES opportunities(id) ON DELETE CASCADE,
+    field_name TEXT NOT NULL,
+    value TEXT,
+    page INTEGER,
+    source_sentence TEXT,
+    method TEXT NOT NULL DEFAULT 'rule',
+    confidence REAL,
+    created_at TEXT NOT NULL,
+    UNIQUE (opportunity_id, field_name)
 );
 
 CREATE TABLE IF NOT EXISTS opportunity_updates (
@@ -206,6 +262,7 @@ CREATE TABLE IF NOT EXISTS profiles (
     company_name TEXT,
     plan TEXT NOT NULL DEFAULT 'free',
     alert_threshold INTEGER NOT NULL DEFAULT 60,
+    exclude_words TEXT,
     contact_email TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -350,6 +407,8 @@ _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
         "source_name": "TEXT",
         "province": "TEXT",
         "sector": "TEXT",
+        "secondary_sector": "TEXT",
+        "sector_source": "TEXT",
         "department": "TEXT",
         "source_count": "INTEGER NOT NULL DEFAULT 1",
     },
@@ -361,6 +420,15 @@ _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
         "fetched_at": "TEXT",
         "extracted_text": "TEXT",
         "extracted_at": "TEXT",
+        "extraction_method": "TEXT",
+        "extraction_status": "TEXT",
+        "page_count": "INTEGER",
+        "ocr_pages": "INTEGER",
+        "ocr_confidence": "REAL",
+        "page_texts": "TEXT",
+    },
+    "profiles": {
+        "exclude_words": "TEXT",
     },
     "analysis_runs": {
         "error_message": "TEXT",
@@ -368,6 +436,22 @@ _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
         "opportunity_id": "INTEGER",
     },
 }
+
+
+def _append_filter_clause(
+    clause: str | None, params: list[Any] | None
+) -> tuple[str, list[Any]]:
+    """Turn a " WHERE ..." clause into an " AND (...)" suffix.
+
+    Notification buckets have their own WHERE block; the shared filter
+    engine's predicate is appended so both use the same rules.
+    """
+    if not clause:
+        return "", []
+    inner = clause.strip()
+    if inner.upper().startswith("WHERE "):
+        inner = inner[len("WHERE ") :]
+    return f" AND ({inner})", list(params or [])
 
 
 class Storage:
@@ -712,18 +796,48 @@ class Storage:
         ).fetchall()
         return [row["url"] for row in rows]
 
-    def _sync_documents(self, opportunity_id: int, urls: list[str]) -> None:
-        """Replace the stored document list for an opportunity."""
-        self.conn.execute(
-            "DELETE FROM opportunity_documents WHERE opportunity_id = ?",
+    def _sync_documents(
+        self, opportunity_id: int, urls: list[str]
+    ) -> dict[str, Any]:
+        """Reconcile the stored document list with the latest collection.
+
+        Preserve-upsert, not delete-all: a row whose URL (normalized,
+        see :func:`storage_common.normalize_document_url`) is still in
+        ``urls`` is left untouched, so its ``content_hash``,
+        ``storage_path``, ``fetched_at`` and extracted text survive a
+        re-collected listing. New URLs are inserted; only rows whose URL
+        disappeared from the list are deleted. An empty list deletes
+        nothing - a listing-only pass must never wipe documents that a
+        detail page already found. Disk files are never touched here.
+
+        Returns ``{"added": n, "kept": n, "removed": [url, ...]}``.
+        """
+        rows = self.conn.execute(
+            "SELECT id, url FROM opportunity_documents WHERE opportunity_id = ? ORDER BY id",
             (opportunity_id,),
-        )
-        for url in urls:
+        ).fetchall()
+        plan = plan_document_sync(((int(row["id"]), str(row["url"])) for row in rows), urls)
+        for document_id in plan["delete"]:
+            self.conn.execute("DELETE FROM opportunity_documents WHERE id = ?", (document_id,))
+        for url in plan["insert"]:
             self.conn.execute(
                 "INSERT INTO opportunity_documents (opportunity_id, url, filename) "
                 "VALUES (?, ?, ?)",
                 (opportunity_id, url, _filename_from_url(url)),
             )
+        report = sync_report(
+            len(plan["insert"]),
+            len(rows) - len(plan["delete"]),
+            plan["removed"],
+        )
+        if report["removed"]:
+            logger.warning(
+                "opportunity %s: removed %d document row(s) no longer listed: %s",
+                opportunity_id,
+                len(report["removed"]),
+                report["removed"],
+            )
+        return report
 
     def _record_update(
         self,
@@ -753,6 +867,42 @@ class Storage:
         ).fetchone()
         return dict(row) if row is not None else None
 
+    def requeue_missing_document_files(
+        self, exists: Any
+    ) -> int:
+        """Clear storage paths whose file is gone, so they queue again.
+
+        ``exists`` is a callable taking the stored relative path and
+        returning True when the file is on disk. Rows whose file is
+        missing go back to ``storage_path = NULL, fetched_at = NULL``.
+        Returns the number of re-queued rows.
+        """
+        rows = self.conn.execute(
+            "SELECT id, storage_path FROM opportunity_documents "
+            "WHERE storage_path IS NOT NULL"
+        ).fetchall()
+        missing = [
+            int(row["id"])
+            for row in rows
+            if not exists(str(row["storage_path"]))
+        ]
+        for document_id in missing:
+            self.conn.execute(
+                "UPDATE opportunity_documents SET storage_path = NULL, "
+                "fetched_at = NULL, extraction_status = NULL WHERE id = ?",
+                (document_id,),
+            )
+        if missing:
+            self.conn.commit()
+        return len(missing)
+
+    def get_document(self, document_id: int) -> dict[str, Any] | None:
+        """One document row by id, or None."""
+        row = self.conn.execute(
+            "SELECT * FROM opportunity_documents WHERE id = ?", (document_id,)
+        ).fetchone()
+        return dict(row) if row is not None else None
+
     def get_documents(self, opportunity_id: int) -> list[dict[str, Any]]:
         """Return the documents attached to an opportunity."""
         rows = self.conn.execute(
@@ -773,15 +923,55 @@ class Storage:
     # document pipeline (Stage 5)
     # ------------------------------------------------------------------
 
-    def list_documents_needing_fetch(self, limit: int = 100) -> list[dict[str, Any]]:
-        """Return document rows never fetched (or never attempted)."""
-        rows = self.conn.execute(
-            "SELECT id, opportunity_id, url, filename FROM opportunity_documents "
-            "WHERE storage_path IS NULL AND fetched_at IS NULL "
-            "ORDER BY id LIMIT ?",
-            (limit,),
-        ).fetchall()
-        return [dict(row) for row in rows]
+    def list_documents_needing_fetch(
+        self, limit: int = 0, source_name: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Return document rows never fetched (or never attempted).
+
+        The queue is round-robin per source: one document from each
+        portal in turn, newest tender first inside a source. A plain
+        newest-first order let one portal fill the whole batch and kept
+        the older sources out of the queue indefinitely.
+
+        ``limit=0`` means every queued document (still interleaved);
+        ``source_name`` restricts the queue to one portal, in which case
+        the order is simply newest tender first.
+        """
+        sql = (
+            "SELECT d.id, d.opportunity_id, d.url, d.filename, "
+            "s.name AS source_name FROM opportunity_documents d "
+            "JOIN opportunities o ON o.id = d.opportunity_id "
+            "JOIN sources s ON s.id = o.source_id "
+            "WHERE d.storage_path IS NULL AND d.fetched_at IS NULL"
+        )
+        params: list[Any] = []
+        if source_name:
+            sql += " AND s.name = ?"
+            params.append(source_name)
+        sql += " ORDER BY d.opportunity_id DESC, d.id"
+        if limit and limit > 0:
+            # The interleaver trims to the limit, so the SQL must read
+            # enough rows to fill it from every source.
+            sql += " LIMIT ?"
+            params.append(limit * _QUEUE_SOURCE_FANOUT)
+        rows = self.conn.execute(sql, params).fetchall()
+        return interleave_by_source(
+            (dict(row) for row in rows),
+            limit=limit,
+            source_order=self._queue_source_order(source_name),
+        )
+
+    def _queue_source_order(self, source_name: str | None) -> list[str]:
+        """Source names in collection order (``sources.id``) for the queue.
+
+        The rotation serves the oldest registered portal first, so a
+        portal that has been waiting longest always gets the first slot
+        instead of whoever happens to own the highest ids.
+        """
+        if source_name:
+            return [source_name]
+        rows = self.conn.execute("SELECT name FROM sources ORDER BY id").fetchall()
+        return [str(row["name"]) for row in rows]
 
     def mark_document_fetched(
         self,
@@ -816,15 +1006,157 @@ class Storage:
         self.conn.commit()
 
     def mark_document_extracted(
-        self, document_id: int, *, extracted_text: str | None, extracted_at: str
+        self,
+        document_id: int,
+        *,
+        extracted_text: str | None,
+        extracted_at: str,
+        extraction_method: str | None = None,
+        extraction_status: str | None = None,
+        page_count: int | None = None,
+        ocr_pages: int | None = None,
+        ocr_confidence: float | None = None,
+        page_texts: str | None = None,
     ) -> None:
-        """Store extracted text (or None when extraction found nothing)."""
+        """Store extracted text and how each page was read."""
         self.conn.execute(
-            "UPDATE opportunity_documents SET extracted_text = ?, extracted_at = ? "
-            "WHERE id = ?",
-            (extracted_text, extracted_at, document_id),
+            "UPDATE opportunity_documents SET extracted_text = ?, "
+            "extracted_at = ?, extraction_method = ?, extraction_status = ?, "
+            "page_count = ?, ocr_pages = ?, ocr_confidence = ?, "
+            "page_texts = ? WHERE id = ?",
+            (
+                extracted_text,
+                extracted_at,
+                extraction_method,
+                extraction_status,
+                page_count,
+                ocr_pages,
+                ocr_confidence,
+                page_texts,
+                document_id,
+            ),
         )
         self.conn.commit()
+
+    def mark_document_extraction_failed(
+        self, document_id: int, *, status: str, extracted_at: str
+    ) -> None:
+        """Record why a downloaded document could not be read."""
+        self.conn.execute(
+            "UPDATE opportunity_documents SET extraction_status = ?, "
+            "extracted_at = ? WHERE id = ?",
+            (status, extracted_at, document_id),
+        )
+        self.conn.commit()
+
+    def list_documents_with_page_texts(
+        self, limit: int = 0
+    ) -> list[dict[str, Any]]:
+        """Downloaded documents that carry page-level text (newest first)."""
+        sql = (
+            "SELECT id, opportunity_id, page_texts FROM opportunity_documents "
+            "WHERE page_texts IS NOT NULL AND page_texts <> '' "
+            "ORDER BY opportunity_id DESC, id"
+        )
+        params: tuple[Any, ...] = ()
+        if limit and limit > 0:
+            sql += " LIMIT ?"
+            params = (limit,)
+        rows = self.conn.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def replace_extracted_fields(
+        self, opportunity_id: int, fields: dict[str, Any]
+    ) -> int:
+        """Replace the extracted fields of one opportunity.
+
+        ``fields`` maps a field name to an object with ``value``,
+        ``page``, ``sentence``, ``method`` and ``confidence``. Existing
+        rows for the same field are replaced, so re-running is
+        idempotent.
+        """
+        created_at = utc_now_iso()
+        self.conn.execute(
+            "DELETE FROM opportunity_field_provenance WHERE opportunity_id = ?",
+            (opportunity_id,),
+        )
+        for name, field in fields.items():
+            self.conn.execute(
+                "INSERT INTO opportunity_field_provenance "
+                "(opportunity_id, field_name, value, page, source_sentence, "
+                "method, confidence, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    opportunity_id,
+                    name,
+                    field.value,
+                    field.page,
+                    field.sentence,
+                    field.method,
+                    field.confidence,
+                    created_at,
+                ),
+            )
+        self.conn.commit()
+        return len(fields)
+
+    def add_sector_correction(
+        self,
+        opportunity_id: int,
+        *,
+        user_id: str,
+        new_sector: str,
+    ) -> dict[str, Any] | None:
+        """Record a user's industry correction and apply it at once.
+
+        The old value is kept in ``sector_corrections`` for the weekly
+        labelled-data export; the opportunity itself is marked
+        ``sector_source = "user"`` so ``--reclassify-sector`` never
+        overwrites it. Returns the updated row, or None for an unknown id.
+        """
+        row = self.conn.execute(
+            "SELECT sector FROM opportunities WHERE id = ?", (opportunity_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        old_sector = row["sector"]
+        self.conn.execute(
+            "INSERT INTO sector_corrections "
+            "(opportunity_id, user_id, old_sector, new_sector, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (opportunity_id, user_id, old_sector, new_sector, utc_now_iso()),
+        )
+        self.conn.execute(
+            "UPDATE opportunities SET sector = ?, sector_source = 'user' "
+            "WHERE id = ?",
+            (new_sector, opportunity_id),
+        )
+        self.conn.commit()
+        return {
+            "opportunity_id": opportunity_id,
+            "old_sector": old_sector,
+            "sector": new_sector,
+            "sector_source": "user",
+        }
+
+    def list_sector_corrections(self, limit: int = 200) -> list[dict[str, Any]]:
+        """Newest industry corrections (labelled data for tuning)."""
+        rows = self.conn.execute(
+            "SELECT opportunity_id, user_id, old_sector, new_sector, "
+            "created_at FROM sector_corrections "
+            "ORDER BY created_at DESC, id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_extracted_fields(self, opportunity_id: int) -> list[dict[str, Any]]:
+        """Extracted fields of one opportunity, in a stable order."""
+        rows = self.conn.execute(
+            "SELECT field_name, value, page, source_sentence, method, "
+            "confidence FROM opportunity_field_provenance "
+            "WHERE opportunity_id = ? ORDER BY field_name",
+            (opportunity_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def clear_failed_document_fetches(self) -> int:
         """Re-queue every attempted-but-failed document; returns count."""
@@ -1036,17 +1368,80 @@ class Storage:
     def list_profiles(self) -> list[dict[str, Any]]:
         """Every profile (user + alert threshold), stable order."""
         rows = self.conn.execute(
-            "SELECT user_id, company_name, plan, alert_threshold "
+            "SELECT user_id, company_name, plan, alert_threshold, exclude_words "
             "FROM profiles ORDER BY user_id"
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def save_profile_preferences(
+        self,
+        user_id: str,
+        *,
+        sectors: list[str] | None = None,
+        source_ids: list[int] | None = None,
+        buyers: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Store the user's saved industry/source/buyer filters.
+
+        An empty list means "no preference of this kind" (match all), not
+        "match nothing". Alerts read these lists so a saved filter also
+        filters notifications.
+        """
+        import json
+
+        now = utc_now_iso()
+        self.conn.execute(
+            "INSERT INTO profile_preferences "
+            "(user_id, sectors, source_ids, buyers, updated_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET sectors = excluded.sectors, "
+            "source_ids = excluded.source_ids, buyers = excluded.buyers, "
+            "updated_at = excluded.updated_at",
+            (
+                user_id,
+                json.dumps(sectors or []),
+                json.dumps(source_ids or []),
+                json.dumps(buyers or []),
+                now,
+            ),
+        )
+        self.conn.commit()
+        return self.get_profile_preferences(user_id)
+
+    def get_profile_preferences(self, user_id: str) -> dict[str, Any]:
+        """Saved filters for one user; empty lists when none are stored."""
+        import json
+
+        row = self.conn.execute(
+            "SELECT user_id, sectors, source_ids, buyers, updated_at "
+            "FROM profile_preferences WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        if row is None:
+            return {
+                "user_id": user_id,
+                "sectors": [],
+                "source_ids": [],
+                "buyers": [],
+                "updated_at": None,
+            }
+        result = dict(row)
+        for field in ("sectors", "source_ids", "buyers"):
+            try:
+                value = json.loads(result.get(field) or "[]")
+            except (TypeError, ValueError):
+                value = []
+            result[field] = value if isinstance(value, list) else []
+        return result
 
     def list_match_alert_candidates(
         self, user_id: str, *, min_score: int, limit: int = 500
     ) -> list[dict[str, Any]]:
         """Matched opportunities with no ``new_match`` alert yet."""
         rows = self.conn.execute(
-            "SELECT o.id, o.title, m.relevance_score, m.level, m.reasons "
+            "SELECT o.id, o.title, o.description, o.category, "
+            "o.organization, o.sector, o.source_id, "
+            "m.relevance_score, m.level, m.reasons "
             "FROM opportunity_matches m "
             "JOIN opportunities o ON o.id = m.opportunity_id "
             "WHERE m.user_id = ? AND m.relevance_score >= ? "
@@ -1063,7 +1458,9 @@ class Storage:
     ) -> list[dict[str, Any]]:
         """Deadlined opportunities the user watches (matched or saved)."""
         rows = self.conn.execute(
-            "SELECT o.id, o.title, o.deadline FROM opportunities o "
+            "SELECT o.id, o.title, o.description, o.category, o.deadline, "
+            "o.organization, o.sector, o.source_id "
+            "FROM opportunities o "
             "WHERE o.deadline IS NOT NULL "
             "AND ("
             "  EXISTS (SELECT 1 FROM opportunity_matches m "
@@ -1095,7 +1492,9 @@ class Storage:
         corrigenda).
         """
         rows = self.conn.execute(
-            "SELECT o.id, o.title, MAX(u.detected_at) AS latest_update "
+            "SELECT o.id, o.title, o.description, o.category, "
+            "o.organization, o.sector, o.source_id, "
+            "MAX(u.detected_at) AS latest_update "
             "FROM opportunities o "
             "JOIN opportunity_updates u ON u.opportunity_id = o.id "
             "WHERE u.field = COALESCE(?, u.field) "
@@ -1110,7 +1509,9 @@ class Storage:
             "AND NOT EXISTS ("
             "  SELECT 1 FROM alerts a WHERE a.user_id = ? "
             "  AND a.opportunity_id = o.id AND a.type = ?) "
-            "GROUP BY o.id, o.title ORDER BY o.id LIMIT ?",
+            "GROUP BY o.id, o.title, o.description, o.category, "
+            "o.organization, o.sector, o.source_id "
+            "ORDER BY o.id LIMIT ?",
             (field, exclude_field, user_id, min_score, user_id,
              user_id, alert_type, limit),
         ).fetchall()
@@ -1174,6 +1575,9 @@ class Storage:
         sector: str | None = None,
         department: str | None = None,
         exclude_expired: datetime | None = None,
+        exclude: str | list[str] | None = None,
+        status: str | None = None,
+        buyer: str | None = None,
     ) -> int:
         """Count opportunities matching the list_opportunities filters.
 
@@ -1198,6 +1602,9 @@ class Storage:
             sector=sector,
             department=department,
             exclude_expired=exclude_expired,
+            exclude=exclude,
+            status=status,
+            buyer=buyer,
         )
         row = self.conn.execute(
             f"SELECT COUNT(*) AS n FROM opportunities{clause}", params
@@ -1329,6 +1736,9 @@ class Storage:
         department: str | None = None,
         sort: str = "newest",
         exclude_expired: datetime | None = None,
+        exclude: str | list[str] | None = None,
+        status: str | None = None,
+        buyer: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return a page of opportunities as plain dicts.
 
@@ -1396,6 +1806,9 @@ class Storage:
             sector=sector,
             department=department,
             exclude_expired=exclude_expired,
+            exclude=exclude,
+            status=status,
+            buyer=buyer,
         )
         if sort == "closing":
             # Earliest deadline first; undated rows last; ties newest
@@ -1408,10 +1821,47 @@ class Storage:
             f"ORDER BY {order_by} LIMIT ? OFFSET ?",
             (*params, limit, offset),
         ).fetchall()
-        return [dict(row) for row in rows]
+        result = [dict(row) for row in rows]
+        self._attach_document_summaries(result)
+        return result
 
-    @staticmethod
-    def opportunity_filter_clause(**kwargs: Any) -> tuple[str, list[Any]]:
+    def _attach_document_summaries(
+        self, rows: list[dict[str, Any]], preview: int = 3
+    ) -> None:
+        """Add ``documents`` (first ``preview`` links) and ``document_count``.
+
+        One extra query for the whole page - ``opportunity_documents`` is
+        read for every listed id in a single ``IN (...)`` statement, never
+        once per row. Tenders without documents get ``[]`` and ``0``, so
+        the API contract is stable even for sources that publish no files.
+        The preview list is the oldest documents first, matching the detail
+        view's order.
+        """
+        if not rows:
+            return
+        ids = [int(row["id"]) for row in rows]
+        placeholders = ",".join("?" for _ in ids)
+        documents: dict[int, list[dict[str, Any]]] = {}
+        counts: dict[int, int] = {}
+        for doc in self.conn.execute(
+            "SELECT opportunity_id, url, filename FROM opportunity_documents "
+            f"WHERE opportunity_id IN ({placeholders}) "
+            "ORDER BY opportunity_id, id",
+            ids,
+        ):
+            opportunity_id = int(doc["opportunity_id"])
+            counts[opportunity_id] = counts.get(opportunity_id, 0) + 1
+            bucket = documents.setdefault(opportunity_id, [])
+            if len(bucket) < preview:
+                bucket.append(
+                    {"url": doc["url"], "filename": doc["filename"]}
+                )
+        for row in rows:
+            opportunity_id = int(row["id"])
+            row["documents"] = documents.get(opportunity_id, [])
+            row["document_count"] = counts.get(opportunity_id, 0)
+
+    def opportunity_filter_clause(self, **kwargs: Any) -> tuple[str, list[Any]]:
         """Public alias of :meth:`_opportunity_filter_clause`.
 
         The full-text search layer reuses the browse filters verbatim, so
@@ -1419,10 +1869,22 @@ class Storage:
         category / source / deadline selection as the list and the two
         produce the same totals.
         """
-        return Storage._opportunity_filter_clause(**kwargs)
+        return self._opportunity_filter_clause(**kwargs)
 
-    @staticmethod
+    def _fts_index_exists(self) -> bool:
+        """True when the FTS5 index table is present (exclude terms use it)."""
+        cached = getattr(self, "_fts_exists_cache", None)
+        if cached is None:
+            row = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'search_fts'"
+            ).fetchone()
+            cached = row is not None
+            self._fts_exists_cache = cached
+        return bool(cached)
+
     def _opportunity_filter_clause(
+        self,
         source_id: int | None,
         deadline_before: datetime | None,
         deadline_after: Any,
@@ -1439,6 +1901,10 @@ class Storage:
         keyword: str | None = None,
         exclude_expired: datetime | None = None,
         source_ids: list[int] | None = None,
+        exclude: str | list[str] | None = None,
+        status: str | None = None,
+        buyer: str | None = None,
+        now: datetime | None = None,
     ) -> tuple[str, list[Any]]:
         """Build the WHERE clause shared by list_opportunities and
         count_opportunities so both always filter identically.
@@ -1551,6 +2017,21 @@ class Storage:
                 ") > datetime(?))"
             )
             params.append(_db_value(exclude_expired))
+        if buyer:
+            # Buyer typeahead: substring on the canonical organisation
+            # name the collector stores (the raw name is kept in history).
+            where.append("organization LIKE ? ESCAPE '\\'")
+            params.append(f"%{escape_like(buyer)}%")
+        exclude_terms = parse_exclude(exclude)
+        if exclude_terms:
+            exclude_where, exclude_params = sqlite_exclude_predicates(
+                exclude_terms, fts_available=self._fts_index_exists()
+            )
+            where.extend(exclude_where)
+            params.extend(exclude_params)
+        status_where, status_params = sqlite_status_predicates(status, now=now)
+        where.extend(status_where)
+        params.extend(status_params)
         if primary_only and source_id is None:
             # One listed tender per notice even when the collector
             # found the same notice on several sources (the primary row
@@ -1671,7 +2152,8 @@ class Storage:
         """
         rows = self.conn.execute(
             "SELECT id, title, organization, description, location, province, "
-            "sector, department, category FROM opportunities"
+            "sector, secondary_sector, sector_source, department, category "
+            "FROM opportunities"
         ).fetchall()
         return [dict(row) for row in rows]
 
@@ -1681,7 +2163,15 @@ class Storage:
         Only known column names are accepted; the backfill builds them
         from :mod:`taxonomy`, never from user input.
         """
-        allowed = ("location", "province", "sector", "department", "category")
+        allowed = (
+            "location",
+            "province",
+            "sector",
+            "secondary_sector",
+            "sector_source",
+            "department",
+            "category",
+        )
         updates = [(key, values[key]) for key in allowed if values.get(key)]
         if not updates:
             return
@@ -1747,6 +2237,9 @@ class Storage:
         deadline_to: str | None = None,
         primary_only: bool = True,
         exclude_expired: datetime | None = None,
+        exclude: str | list[str] | None = None,
+        status: str | None = None,
+        buyer: str | None = None,
     ) -> dict[str, list[Any]]:
         """Filter options that still have matches under the other filters.
 
@@ -1776,6 +2269,9 @@ class Storage:
             "deadline_to": deadline_to,
             "primary_only": primary_only,
             "exclude_expired": exclude_expired,
+            "exclude": exclude,
+            "status": status,
+            "buyer": buyer,
         }
         columns = {
             "province": "province",
@@ -1858,7 +2354,13 @@ class Storage:
         return [dict(row) for row in rows]
 
     def list_new_tenders(
-        self, days: int, limit: int = 50, *, now: datetime | None = None
+        self,
+        days: int,
+        limit: int = 50,
+        *,
+        now: datetime | None = None,
+        filter_clause: str | None = None,
+        filter_params: list[Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Primary rows newly published within the last ``days`` days.
 
@@ -1869,17 +2371,24 @@ class Storage:
         now = now or datetime.now(timezone.utc)
         cutoff = (now - timedelta(days=days)).isoformat()
         limit = min(max(int(limit), 0), _API_RESULT_LIMIT_MAX)
+        extra, extra_params = _append_filter_clause(filter_clause, filter_params)
         rows = self.conn.execute(
             "SELECT * FROM opportunities "
             "WHERE is_primary = 1 AND published_at IS NOT NULL "
-            "AND published_at >= ? "
-            "ORDER BY published_at DESC, id DESC LIMIT ?",
-            (cutoff, limit),
+            "AND published_at >= ?" + extra +
+            " ORDER BY published_at DESC, id DESC LIMIT ?",
+            (cutoff, *extra_params, limit),
         ).fetchall()
         return [dict(row) for row in rows]
 
     def list_closing_soon(
-        self, days: int, limit: int = 50, *, now: datetime | None = None
+        self,
+        days: int,
+        limit: int = 50,
+        *,
+        now: datetime | None = None,
+        filter_clause: str | None = None,
+        filter_params: list[Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Primary rows whose deadline falls within the next ``days`` days.
 
@@ -1890,12 +2399,13 @@ class Storage:
         today = now.isoformat()
         horizon = (now + timedelta(days=days)).isoformat()
         limit = min(max(int(limit), 0), _API_RESULT_LIMIT_MAX)
+        extra, extra_params = _append_filter_clause(filter_clause, filter_params)
         rows = self.conn.execute(
             "SELECT * FROM opportunities "
             "WHERE is_primary = 1 AND deadline IS NOT NULL "
-            "AND deadline >= ? AND deadline <= ? "
-            "ORDER BY deadline ASC, id DESC LIMIT ?",
-            (today, horizon, limit),
+            "AND deadline >= ? AND deadline <= ?" + extra +
+            " ORDER BY deadline ASC, id DESC LIMIT ?",
+            (today, horizon, *extra_params, limit),
         ).fetchall()
         return [dict(row) for row in rows]
 

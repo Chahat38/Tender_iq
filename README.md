@@ -112,7 +112,9 @@ fetch (compliance-gated) → store → dedup → AI analysis → alerts
 Other modes: `--search QUERY`, `--rebuild-index`,
 `--backfill-taxonomy` (fill city/province/sector/department on rows
 collected before those fields existed; also runs after every scheduled
-collection).
+collection), `--reclassify-sector` (re-run the subject classifier over
+every stored tender, write `sector` + `secondary_sector` +
+`sector_source`, and keep user corrections).
 
 ## Sources
 
@@ -178,7 +180,51 @@ To fill the fields on rows stored before this feature:
 python collector/main.py --backfill-taxonomy
 ```
 
-## API (read-only)
+## Filters and search
+
+One filter engine (`collector/filters.py`) builds the WHERE clause for
+`/opportunities`, `/opportunities/query`, `/search`, `/facets`, the
+counts and the SQLite/Postgres backends. A count therefore always equals
+the records the same filters return.
+
+* **Keyword scope:** the FTS5 index covers the title, description,
+  category, location and reference number. The buyer (organization) is
+  not indexed, so searching "Punjab" never returns a tender only because
+  the buyer is the Punjab Information Technology Board. An exact
+  reference-number match ranks first; title hits outrank description
+  hits.
+* **Exclude words (`exclude=`):** up to 10 comma-separated terms. A
+  tender is dropped when a term appears as a whole word in its title,
+  description or category. The buyer name is never read. SQLite checks
+  the FTS index, Postgres uses word-boundary regex; both return the same
+  rows.
+* **Status (`status=`):** `open` (no deadline or a future one), `closing`
+  (next 7 days), `closed` (deadline passed). Closed tenders are hidden by
+  default because the API's live view excludes past deadlines; set
+  `status=closed` or a deadline window to see them.
+* **Buyer (`buyer=`):** substring match on the canonical organisation
+  name. The keyword box never searches it.
+* **Industry:** `collector/taxonomy.py::classify_sector` decides the
+  industry from title + items/scope + description (never the buyer).
+  "Other" means no rule matched and never appears under a selected
+  industry. The IT include/exclude table is data at the top of that
+  section and is covered by 60 unit-test titles.
+* **Notifications and alerts:** `/notifications` accepts the same
+  industry, source, buyer, city and exclude filters. The alert worker
+  reads `profiles.exclude_words` and skips a matching tender for every
+  alert type, so a notification never shows a tender the user filtered
+  out.
+* **UI:** the filter bar has buyer, status and exclude-word chips; the
+  active filters live in the URL query string (`#/tenders?industry=...`),
+  so a view can be shared and the back button works. Default sort is
+  soonest closing first. On a phone the filters collapse into one
+  "Filters (n)" button, and the intro panel shrinks so the first tender
+  is visible on the first screen.
+* **Sources page:** a source whose latest run stored nothing shows
+  "No data", not "Active". Adapter class names and raw error text are not
+  shown to the public.
+
+## Documents and OCR
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -299,6 +345,112 @@ SQLite FTS5 (`api.py` `/search` branch).
 Optional hardening: a Supabase/RLS read-only role keyed to the frontend
 doesn't fit the API-first design here, so keep `DATABASE_URL` server-side
 secret and serve the UI as a plain static site.
+
+## Documents and OCR
+
+The `--documents` mode downloads queued PDFs/DOCX files through the same
+polite client (robots.txt, 2.5 s delay, identifying User-Agent) and
+stores them content-addressed. `collector/documents.py` reads every PDF
+page by page: the embedded text layer first; only a page with less than
+40 characters is rasterised at 300 dpi and OCR'd with Tesseract
+(`eng+urd`). Each page keeps its number, text, method (`text`/`ocr`) and
+OCR confidence.
+
+Install the OCR stack before using `--documents --docs-ocr`:
+
+```bash
+# Debian/Ubuntu
+apt-get install tesseract-ocr tesseract-ocr-urd poppler-utils
+python -m pip install pdf2image pytesseract
+```
+
+A password-protected or corrupt PDF is marked `extraction_status =
+failed: <reason>` and the run continues. A page whose OCR fails keeps its
+empty text layer; the document is never dropped. The report line prints
+downloaded, extracted, OCR-read, extract-failed and fetch-failed counts.
+
+Crawl detail pages for every source that has a detail parser:
+
+```bash
+python scripts/crawl_details.py --enrich-limit 300
+python scripts/crawl_details.py --adapter ppra_epms --download
+```
+
+The script names each listing-only source and skips it, so a source
+without a detail parser is visible, not silently counted as success.
+Only POF, PPRA EPMS and PTCL have detail parsers today.
+
+Stored files are served by `GET /documents/{id}/file`, and the detail
+page shows a "Download PDF" button only when the file is on disk. If the
+database kept a path but the file is gone, re-queue those rows:
+
+```bash
+python collector/main.py --db var/tenderscout.db --docs-recheck-missing
+```
+
+Check why a tender has no PDF:
+
+```bash
+python scripts/report_documents.py --db var/tenderscout.db
+```
+
+The table shows, per source, how many tenders exist, how many carry a
+document link, how many files are stored, and how many links are still
+pending or failed. A tender with no link means the portal published no
+document. `--docs-source "GB PPRA"` limits a `--documents` run to one
+source.
+
+`--documents` has no per-run cap by default (`--docs-limit 0` = every
+queued document). Newest tenders come first and a fetched row leaves the
+queue, so each run resumes where the last stopped. `--retry-failed`
+re-queues failed fetches.
+
+`--extract` reads the stored page text with deterministic rules and
+writes `opportunity_field_provenance`: reference number (full, never
+digits only), closing date and time, bid security, document fee, funding
+source, submission method and eligibility. Every value keeps its page,
+source sentence, method (`rule`) and confidence. A field the text does
+not state is absent, never guessed. `GET /opportunities/{id}` returns
+these fields as `extracted_fields`.
+
+Saved browse filters feed the alerts. `PUT
+/profiles/{user_id}/preferences` with `sectors`, `source_ids` and
+`buyers` stores them; `GET` returns them. An empty list means "no
+preference". The alert worker skips a tender that fails a saved filter,
+for all four alert types. The filter bar has a "Save for alerts" button
+that saves the current industry, sources and buyer. Migration `005_saved_filters.sql` adds the
+columns on Postgres.
+
+Each source line in the `--documents` run also prints its own
+"documents found / downloaded / failed" counts.
+
+A user can report a wrong industry. `POST
+/opportunities/{id}/sector-correction` with `{"user_id": ..., "sector":
+...}` stores the old value in `sector_corrections`, sets the new sector
+and marks `sector_source = "user"`. `--reclassify-sector` never
+overwrites a user correction. The detail page has the matching "Wrong
+industry?" control. There is no sign-in yet, so the page sends an
+anonymous device id.
+
+Buyer names are cleaned for display only: a trailing bracket that
+repeats the name ("HEC (HEC)") is dropped, extra spaces are collapsed,
+and a useful acronym such as "(PIMS)" is kept. The stored value never
+changes.
+
+Export user industry corrections as labelled data:
+
+```bash
+python scripts/export_sector_corrections.py --out corrections.csv
+```
+
+The CSV has one row per correction and never copies tender text.
+
+Measure the industry classifier against labelled data:
+
+```bash
+python scripts/eval_sector.py labelled_sample_200.csv
+python scripts/eval_sector.py --demo   # 60-title developer table
+```
 
 ## Layout
 
