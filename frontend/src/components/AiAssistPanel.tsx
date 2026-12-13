@@ -1,10 +1,20 @@
-import { useState } from "react";
-import { aiAnalyze, aiDedup, aiGenerateRfp, ApiError } from "../api";
+import { useEffect, useState, type FormEvent } from "react";
+import {
+  aiAnalyze,
+  aiDedup,
+  aiGenerateRfp,
+  ApiError,
+  askTenderQuestion,
+  getTenderAnalysis,
+  startTenderAnalysis,
+} from "../api";
 import type {
   AiAnalysis,
   AiDedupResult,
   AiRfpDraft,
   DuplicateLink,
+  TenderAnalysisRun,
+  TenderChatResponse,
 } from "../types";
 
 interface AiAssistPanelProps {
@@ -34,6 +44,12 @@ function errorText(err: unknown): string {
   return String(err);
 }
 
+function isUnavailable(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 404;
+}
+
+const RUNNING_STATUSES = new Set(["queued", "pending", "running"]);
+
 /** AI assistant for one tender, shown beside the record in a copilot column. */
 export function AiAssistPanel({ opportunityId, duplicates }: AiAssistPanelProps) {
   const [analysis, setAnalysis] = useState<AiAnalysis | null>(null);
@@ -50,7 +66,63 @@ export function AiAssistPanel({ opportunityId, duplicates }: AiAssistPanelProps)
   const [drafting, setDrafting] = useState(false);
   const [draftError, setDraftError] = useState<string | null>(null);
 
+  const [deep, setDeep] = useState<TenderAnalysisRun | null>(null);
+  const [deepUnavailable, setDeepUnavailable] = useState(false);
+  const [deepError, setDeepError] = useState<string | null>(null);
+  const [deepStarting, setDeepStarting] = useState(false);
+  const [question, setQuestion] = useState("");
+  const [chat, setChat] = useState<TenderChatResponse | null>(null);
+  const [chatting, setChatting] = useState(false);
+
   const duplicateIds = duplicates.map((duplicate) => duplicate.id);
+  const deepRunning =
+    deepStarting ||
+    (deep !== null &&
+      (deep.running === true || RUNNING_STATUSES.has(deep.status)));
+
+  useEffect(() => {
+    const controller = new AbortController();
+    getTenderAnalysis(opportunityId, controller.signal)
+      .then((result) => {
+        if (!controller.signal.aborted) {
+          setDeep(result);
+        }
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted || isUnavailable(err)) {
+          if (!controller.signal.aborted) {
+            setDeepUnavailable(true);
+          }
+          return;
+        }
+        setDeepError(errorText(err));
+      });
+    return () => controller.abort();
+  }, [opportunityId]);
+
+  useEffect(() => {
+    if (!deepRunning) {
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setInterval(() => {
+      getTenderAnalysis(opportunityId, controller.signal)
+        .then((result) => {
+          if (!controller.signal.aborted) {
+            setDeep(result);
+          }
+        })
+        .catch((err: unknown) => {
+          if (!controller.signal.aborted) {
+            setDeepError(errorText(err));
+          }
+        });
+    }, 2500);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [opportunityId, deepRunning]);
 
   function handleAnalyze() {
     setAnalyzing(true);
@@ -71,6 +143,41 @@ export function AiAssistPanel({ opportunityId, duplicates }: AiAssistPanelProps)
       .then(setDedup)
       .catch((err: unknown) => setDedupError(errorText(err)))
       .finally(() => setCheckingDuplicates(false));
+  }
+
+  function handleDeepAnalyze(force = false) {
+    setDeepStarting(true);
+    setDeepError(null);
+    startTenderAnalysis(opportunityId, force)
+      .then((started) => {
+        setDeep({
+          opportunity_id: opportunityId,
+          status: started.status === "running" ? "running" : "queued",
+          stage: null,
+          error: null,
+          summary: null,
+          fields: {},
+          notes: [],
+          documents: [],
+          running: true,
+        });
+      })
+      .catch((err: unknown) => setDeepError(errorText(err)))
+      .finally(() => setDeepStarting(false));
+  }
+
+  function handleAsk(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const text = question.trim();
+    if (!text || chatting) {
+      return;
+    }
+    setChatting(true);
+    setDeepError(null);
+    askTenderQuestion(opportunityId, text)
+      .then(setChat)
+      .catch((err: unknown) => setDeepError(errorText(err)))
+      .finally(() => setChatting(false));
   }
 
   function handleDraft() {
@@ -170,6 +277,150 @@ export function AiAssistPanel({ opportunityId, duplicates }: AiAssistPanelProps)
           )}
         </div>
       ) : null}
+
+      {deepUnavailable ? null : (
+        <div className="mt-5 border-t border-violet-500/20 pt-4">
+          <h4 className="text-sm font-medium text-slate-200">
+            Read the tender documents
+          </h4>
+          <p className="mt-1 text-xs text-slate-500">
+            Opens the tender&apos;s own page and documents. Every value keeps
+            its page evidence.
+          </p>
+          {deep === null || deep.status === "not_started" ? (
+            <button
+              type="button"
+              onClick={() => handleDeepAnalyze()}
+              disabled={deepStarting}
+              className="mt-2 rounded-lg border border-violet-500/40 bg-violet-500/10 px-3 py-2 text-sm font-medium text-violet-200 transition enabled:hover:bg-violet-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {deepStarting ? "Starting…" : "Read source documents"}
+            </button>
+          ) : null}
+          {deepRunning ? (
+            <p role="status" className="mt-3 text-sm text-slate-300">
+              {deep?.stage
+                ? `Working: ${deep.stage.replace(/_/g, " ")}…`
+                : "Starting the document read…"}
+            </p>
+          ) : null}
+          {deep?.status === "failed" ? (
+            <div className="mt-3 space-y-2">
+              <p role="alert" className="text-sm text-rose-300">
+                {deep.error ?? "The analysis failed."}
+              </p>
+              <button
+                type="button"
+                onClick={() => handleDeepAnalyze(true)}
+                className="rounded-lg border border-violet-500/40 px-3 py-1.5 text-sm text-violet-200 hover:bg-violet-500/10"
+              >
+                Try again
+              </button>
+            </div>
+          ) : null}
+          {deep?.status === "ready" ? (
+            <div className="mt-3 space-y-3">
+              <p className="text-sm leading-relaxed text-slate-200">
+                {deep.summary}
+              </p>
+              <dl className="space-y-2">
+                {Object.entries(deep.fields)
+                  .filter(([name]) => name !== "summary")
+                  .map(([name, field]) => (
+                    <div
+                      key={name}
+                      className="rounded-lg border border-slate-800 bg-slate-950/40 p-2.5"
+                    >
+                      <dt className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                        {name.replace(/_/g, " ")}
+                      </dt>
+                      <dd className="mt-0.5 text-sm break-words text-slate-200">
+                        {field.value}
+                      </dd>
+                      {field.verified && field.evidence_quote ? (
+                        <p className="mt-1 text-[11px] text-slate-500">
+                          “{field.evidence_quote}” — {field.document} p.
+                          {field.page}
+                        </p>
+                      ) : field.status === "unverified" ? (
+                        <p className="mt-1 text-[11px] text-amber-400">
+                          Evidence could not be checked.
+                        </p>
+                      ) : null}
+                    </div>
+                  ))}
+              </dl>
+              {deep.documents.length > 0 ? (
+                <div>
+                  <h5 className="text-xs font-medium text-slate-400">
+                    Documents ({deep.documents.length})
+                  </h5>
+                  <ul className="mt-2 space-y-1">
+                    {deep.documents.map((document) => (
+                      <li key={document.url} className="text-xs text-slate-400">
+                        <a
+                          href={document.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-sky-400 hover:underline"
+                        >
+                          {document.label ?? document.name}
+                        </a>{" "}
+                        <span>[{document.status}]</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+              <form onSubmit={handleAsk} className="space-y-2">
+                <label
+                  htmlFor={`tender-question-${opportunityId}`}
+                  className="text-xs font-medium text-slate-400"
+                >
+                  Ask about this tender
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    id={`tender-question-${opportunityId}`}
+                    type="text"
+                    value={question}
+                    onChange={(event) => setQuestion(event.target.value)}
+                    maxLength={2000}
+                    placeholder="What is the bid security?"
+                    className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-200 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={chatting || question.trim().length < 2}
+                    className="rounded-lg bg-slate-800 px-3 py-2 text-sm text-slate-200 enabled:hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {chatting ? "Asking…" : "Ask"}
+                  </button>
+                </div>
+              </form>
+              {chat !== null ? (
+                <div className="rounded-lg border border-slate-700 bg-slate-900/60 p-3">
+                  <p className="text-sm text-slate-200">{chat.answer}</p>
+                  {chat.citations.map((citation, index) => (
+                    <p
+                      key={index}
+                      className="mt-1 text-[11px] text-slate-500"
+                    >
+                      “{citation.quote}” — {citation.document} p.
+                      {citation.page}
+                    </p>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          {deepError !== null ? (
+            <p role="alert" className="mt-2 text-sm text-rose-300">
+              {deepError}
+            </p>
+          ) : null}
+        </div>
+      )}
 
       {dedupError !== null ? (
         <p role="alert" className="mt-3 text-sm text-rose-300">

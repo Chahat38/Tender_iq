@@ -124,6 +124,32 @@ CREATE TABLE IF NOT EXISTS opportunity_documents (
     UNIQUE (opportunity_id, url)
 );
 
+CREATE TABLE IF NOT EXISTS tender_analyses (
+    opportunity_id INTEGER PRIMARY KEY REFERENCES opportunities(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'pending',
+    stage TEXT,
+    fingerprint TEXT,
+    result TEXT,
+    sources TEXT,
+    provider TEXT,
+    model TEXT,
+    error_message TEXT,
+    created_at TEXT,
+    updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS tender_chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    opportunity_id INTEGER NOT NULL REFERENCES opportunities(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    message TEXT NOT NULL,
+    citations TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tender_chat_opportunity
+    ON tender_chat_messages (opportunity_id, id);
+
 CREATE TABLE IF NOT EXISTS opportunity_requirements (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     opportunity_id INTEGER NOT NULL REFERENCES opportunities(id) ON DELETE CASCADE,
@@ -426,6 +452,10 @@ _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
         "ocr_pages": "INTEGER",
         "ocr_confidence": "REAL",
         "page_texts": "TEXT",
+        "discovered_label": "TEXT",
+        "access_status": "TEXT",
+        "access_reason": "TEXT",
+        "discovered_at": "TEXT",
     },
     "profiles": {
         "exclude_words": "TEXT",
@@ -1073,6 +1103,149 @@ class Storage:
             (status, extracted_at, document_id),
         )
         self.conn.commit()
+
+    # ------------------------------------------------------------------
+    # on-demand tender analysis (Phase A)
+    # ------------------------------------------------------------------
+
+    def upsert_tender_analysis(
+        self,
+        opportunity_id: int,
+        *,
+        status: str,
+        stage: str | None = None,
+        fingerprint: str | None = None,
+        result: str | None = None,
+        sources: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        error_message: str | None = None,
+        created_at: str | None = None,
+    ) -> None:
+        """Insert or update the analysis row for one tender.
+
+        Values not passed keep what the row already has, so a progress
+        update never wipes the stored result.
+        """
+        now = created_at or utc_now_iso()
+        self.conn.execute(
+            "INSERT INTO tender_analyses (opportunity_id, status, stage, "
+            "fingerprint, result, sources, provider, model, error_message, "
+            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (opportunity_id) DO UPDATE SET "
+            "status = excluded.status, "
+            "stage = COALESCE(excluded.stage, tender_analyses.stage), "
+            "fingerprint = COALESCE(excluded.fingerprint, tender_analyses.fingerprint), "
+            "result = COALESCE(excluded.result, tender_analyses.result), "
+            "sources = COALESCE(excluded.sources, tender_analyses.sources), "
+            "provider = COALESCE(excluded.provider, tender_analyses.provider), "
+            "model = COALESCE(excluded.model, tender_analyses.model), "
+            "error_message = excluded.error_message, "
+            "updated_at = excluded.updated_at",
+            (
+                opportunity_id, status, stage, fingerprint, result, sources,
+                provider, model, error_message, now, now,
+            ),
+        )
+        self.conn.commit()
+
+    def get_tender_analysis(self, opportunity_id: int) -> dict[str, Any] | None:
+        """The analysis row for one tender, or None."""
+        row = self.conn.execute(
+            "SELECT * FROM tender_analyses WHERE opportunity_id = ?",
+            (opportunity_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def add_tender_chat_message(
+        self,
+        opportunity_id: int,
+        *,
+        role: str,
+        message: str,
+        citations: str | None,
+        created_at: str,
+    ) -> int:
+        """Append one chat turn; returns its id."""
+        cursor = self.conn.execute(
+            "INSERT INTO tender_chat_messages (opportunity_id, role, message, "
+            "citations, created_at) VALUES (?, ?, ?, ?, ?)",
+            (opportunity_id, role, message, citations, created_at),
+        )
+        self.conn.commit()
+        return int(cursor.lastrowid)
+
+    def list_tender_chat_messages(
+        self, opportunity_id: int, *, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """Recent chat turns for one tender, oldest first."""
+        rows = self.conn.execute(
+            "SELECT id, role, message, citations, created_at FROM "
+            "tender_chat_messages WHERE opportunity_id = ? "
+            "ORDER BY id DESC LIMIT ?",
+            (opportunity_id, limit),
+        ).fetchall()
+        return [dict(row) for row in reversed(rows)]
+
+    def record_discovered_document(
+        self,
+        opportunity_id: int,
+        *,
+        url: str,
+        label: str | None,
+        mime_type: str | None,
+        status: str,
+        reason: str | None,
+        byte_size: int | None,
+        content_hash: str | None,
+        fetched_at: str,
+        extraction_status: str | None,
+        extracted_text: str | None,
+        page_count: int | None,
+        extraction_method: str | None,
+        page_texts: str | None,
+    ) -> int:
+        """Store one discovered document and its access/extraction state.
+
+        The original URL is the link the UI shows; no file is stored.
+        """
+        self.conn.execute(
+            "INSERT INTO opportunity_documents (opportunity_id, url, filename, "
+            "mime_type, byte_size, fetched_at, content_hash, extracted_text, "
+            "extracted_at, extraction_method, extraction_status, page_count, "
+            "page_texts, discovered_label, access_status, access_reason, "
+            "discovered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (opportunity_id, url) DO UPDATE SET "
+            "filename = COALESCE(excluded.filename, opportunity_documents.filename), "
+            "mime_type = COALESCE(excluded.mime_type, opportunity_documents.mime_type), "
+            "byte_size = COALESCE(excluded.byte_size, opportunity_documents.byte_size), "
+            "fetched_at = COALESCE(excluded.fetched_at, opportunity_documents.fetched_at), "
+            "content_hash = COALESCE(excluded.content_hash, opportunity_documents.content_hash), "
+            "extracted_text = COALESCE(excluded.extracted_text, opportunity_documents.extracted_text), "
+            "extracted_at = COALESCE(excluded.extracted_at, opportunity_documents.extracted_at), "
+            "extraction_method = COALESCE(excluded.extraction_method, opportunity_documents.extraction_method), "
+            "extraction_status = COALESCE(excluded.extraction_status, opportunity_documents.extraction_status), "
+            "page_count = COALESCE(excluded.page_count, opportunity_documents.page_count), "
+            "page_texts = COALESCE(excluded.page_texts, opportunity_documents.page_texts), "
+            "discovered_label = COALESCE(excluded.discovered_label, opportunity_documents.discovered_label), "
+            "access_status = excluded.access_status, "
+            "access_reason = excluded.access_reason, "
+            "discovered_at = COALESCE(excluded.discovered_at, opportunity_documents.discovered_at)",
+            (
+                opportunity_id, url, label, mime_type, byte_size, fetched_at,
+                content_hash, extracted_text,
+                utc_now_iso() if extracted_text else None,
+                extraction_method, extraction_status, page_count, page_texts,
+                label, status, reason, fetched_at,
+            ),
+        )
+        self.conn.commit()
+        row = self.conn.execute(
+            "SELECT id FROM opportunity_documents WHERE opportunity_id = ? "
+            "AND url = ?",
+            (opportunity_id, url),
+        ).fetchone()
+        return int(row["id"]) if row is not None else 0
 
     def list_documents_with_page_texts(
         self, limit: int = 0

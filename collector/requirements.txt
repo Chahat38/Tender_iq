@@ -24,6 +24,10 @@ python-docx==1.1.2
 crawlee==1.11.5
 # Tender document text extraction (OCR stays an optional later step).
 pypdf==5.1.0
+# On-demand tender analysis: table text from PDFs and XLSX reading.
+# Both are permissive licences (pdfplumber MIT, openpyxl MIT).
+pdfplumber==0.11.4
+openpyxl==3.1.5
 # Postgres grammar check for supabase/migrations (CI validates the
 # migration with PostgreSQL's own parser before it ever reaches a server).
 pglast==8.5

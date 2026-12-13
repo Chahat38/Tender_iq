@@ -811,6 +811,10 @@ class TestReadOnly:
         "/ai/analyze/{opportunity_id}",
         "/ai/dedup",
         "/ai/rfp",
+        # On-demand analysis writes only its own new tables and stays
+        # behind TENDERSCOUT_ANALYSIS_ENABLED plus a shared token.
+        "/opportunities/{opportunity_id}/analysis",
+        "/opportunities/{opportunity_id}/chat",
         # The one deliberate write: the product spec requires a
         # user-submitted "wrong industry" correction.
         "/opportunities/{opportunity_id}/sector-correction",

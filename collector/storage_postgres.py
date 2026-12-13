@@ -824,6 +824,150 @@ class PostgresStorage:
             )
         self.conn.commit()
 
+    # ------------------------------------------------------------------
+    # on-demand tender analysis (Phase A, parity with SQLite)
+    # ------------------------------------------------------------------
+
+    def upsert_tender_analysis(
+        self,
+        opportunity_id: int,
+        *,
+        status: str,
+        stage: str | None = None,
+        fingerprint: str | None = None,
+        result: str | None = None,
+        sources: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        error_message: str | None = None,
+        created_at: str | None = None,
+    ) -> None:
+        """Insert or update the analysis row for one tender (Postgres)."""
+        now = created_at or utc_now_iso()
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO tender_analyses (opportunity_id, status, stage, "
+                "fingerprint, result, sources, provider, model, "
+                "error_message, created_at, updated_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT (opportunity_id) DO UPDATE SET "
+                "status = excluded.status, "
+                "stage = COALESCE(excluded.stage, tender_analyses.stage), "
+                "fingerprint = COALESCE(excluded.fingerprint, tender_analyses.fingerprint), "
+                "result = COALESCE(excluded.result, tender_analyses.result), "
+                "sources = COALESCE(excluded.sources, tender_analyses.sources), "
+                "provider = COALESCE(excluded.provider, tender_analyses.provider), "
+                "model = COALESCE(excluded.model, tender_analyses.model), "
+                "error_message = excluded.error_message, "
+                "updated_at = excluded.updated_at",
+                (
+                    opportunity_id, status, stage, fingerprint, result, sources,
+                    provider, model, error_message, now, now,
+                ),
+            )
+        self.conn.commit()
+
+    def get_tender_analysis(self, opportunity_id: int) -> dict[str, Any] | None:
+        """The analysis row for one tender, or None (Postgres)."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM tender_analyses WHERE opportunity_id = %s",
+                (opportunity_id,),
+            )
+            row = cur.fetchone()
+        return _serialise(row) if row is not None else None
+
+    def add_tender_chat_message(
+        self,
+        opportunity_id: int,
+        *,
+        role: str,
+        message: str,
+        citations: str | None,
+        created_at: str,
+    ) -> int:
+        """Append one chat turn; returns its id (Postgres)."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO tender_chat_messages (opportunity_id, role, "
+                "message, citations, created_at) VALUES (%s, %s, %s, %s, %s) "
+                "RETURNING id",
+                (opportunity_id, role, message, citations, created_at),
+            )
+            row = cur.fetchone()
+        self.conn.commit()
+        return int(row["id"]) if row is not None else 0
+
+    def list_tender_chat_messages(
+        self, opportunity_id: int, *, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """Recent chat turns for one tender, oldest first (Postgres)."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, role, message, citations, created_at FROM "
+                "tender_chat_messages WHERE opportunity_id = %s "
+                "ORDER BY id DESC LIMIT %s",
+                (opportunity_id, limit),
+            )
+            rows = cur.fetchall()
+        return [_serialise(row) for row in reversed(rows)]
+
+    def record_discovered_document(
+        self,
+        opportunity_id: int,
+        *,
+        url: str,
+        label: str | None,
+        mime_type: str | None,
+        status: str,
+        reason: str | None,
+        byte_size: int | None,
+        content_hash: str | None,
+        fetched_at: str,
+        extraction_status: str | None,
+        extracted_text: str | None,
+        page_count: int | None,
+        extraction_method: str | None,
+        page_texts: str | None,
+    ) -> int:
+        """Store one discovered document and its access state (Postgres)."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO opportunity_documents (opportunity_id, url, "
+                "filename, mime_type, byte_size, fetched_at, content_hash, "
+                "extracted_text, extracted_at, extraction_method, "
+                "extraction_status, page_count, page_texts, discovered_label, "
+                "access_status, access_reason, discovered_at) VALUES "
+                "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT (opportunity_id, url) DO UPDATE SET "
+                "filename = COALESCE(excluded.filename, opportunity_documents.filename), "
+                "mime_type = COALESCE(excluded.mime_type, opportunity_documents.mime_type), "
+                "byte_size = COALESCE(excluded.byte_size, opportunity_documents.byte_size), "
+                "fetched_at = COALESCE(excluded.fetched_at, opportunity_documents.fetched_at), "
+                "content_hash = COALESCE(excluded.content_hash, opportunity_documents.content_hash), "
+                "extracted_text = COALESCE(excluded.extracted_text, opportunity_documents.extracted_text), "
+                "extracted_at = COALESCE(excluded.extracted_at, opportunity_documents.extracted_at), "
+                "extraction_method = COALESCE(excluded.extraction_method, opportunity_documents.extraction_method), "
+                "extraction_status = COALESCE(excluded.extraction_status, opportunity_documents.extraction_status), "
+                "page_count = COALESCE(excluded.page_count, opportunity_documents.page_count), "
+                "page_texts = COALESCE(excluded.page_texts, opportunity_documents.page_texts), "
+                "discovered_label = COALESCE(excluded.discovered_label, opportunity_documents.discovered_label), "
+                "access_status = excluded.access_status, "
+                "access_reason = excluded.access_reason, "
+                "discovered_at = COALESCE(excluded.discovered_at, opportunity_documents.discovered_at) "
+                "RETURNING id",
+                (
+                    opportunity_id, url, label, mime_type, byte_size, fetched_at,
+                    content_hash, extracted_text,
+                    utc_now_iso() if extracted_text else None,
+                    extraction_method, extraction_status, page_count, page_texts,
+                    label, status, reason, fetched_at,
+                ),
+            )
+            row = cur.fetchone()
+        self.conn.commit()
+        return int(row["id"]) if row is not None else 0
+
     def list_documents_with_page_texts(
         self, limit: int = 0
     ) -> list[dict[str, Any]]:

@@ -235,6 +235,10 @@ the records the same filters return.
 | `POST /opportunities/query` | same, JSON body with tri-state deadline filter |
 | `GET /opportunities/{id}` | one opportunity + documents + update history |
 | `GET /opportunities/{id}/analysis` | AI analysis of one opportunity |
+| `POST /opportunities/{id}/analysis` | read this tender's page and documents in the background (feature-flagged) |
+| `GET /opportunities/{id}/analysis/run` | progress and stored result of that read |
+| `GET /opportunities/{id}/documents` | document links with access and extraction state |
+| `POST /opportunities/{id}/chat` | answer a question from this tender's stored pages only |
 | `GET /search?q=` | FTS5 full-text search (bm25) |
 | `GET /locations` | city facet (`?include_all=true` = complete city list) |
 | `GET /provinces` | province facet (`?include_all=true` = canonical 7 provinces) |
@@ -274,6 +278,13 @@ crawling: `CONTACT_EMAIL`. Optional: `DATABASE_URL`,
 `OPENAI_BASE_URL`, `TENDERSCOUT_LLM_MODEL`, `SLACK_WEBHOOK_URL`,
 `TENDERSCOUT_RATE_LIMIT`, `TENDERSCOUT_CORS_ORIGINS` (comma-separated
 browser origins, default `*`), `TEST_DATABASE_URL` (Postgres tests only).
+
+The on-demand document read is off by default. Set
+`TENDERSCOUT_ANALYSIS_ENABLED=1` and a shared
+`TENDERSCOUT_ANALYSIS_TOKEN`; the browser sends the same value as
+`VITE_ANALYSIS_TOKEN`. `GEMINI_API_KEY` (or an OpenAI-compatible key)
+enables the model pass; without a key the label-value fallback runs.
+`TENDERSCOUT_ANALYSIS_ALLOW_UNAUTHENTICATED=1` is for a local test only.
 
 ## Testing & CI
 

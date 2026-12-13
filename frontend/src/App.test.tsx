@@ -45,6 +45,9 @@ vi.mock("./api", () => ({
   aiAnalyze: vi.fn(),
   aiDedup: vi.fn(),
   aiGenerateRfp: vi.fn(),
+  startTenderAnalysis: vi.fn(),
+  getTenderAnalysis: vi.fn(),
+  askTenderQuestion: vi.fn(),
 }));
 
 import * as api from "./api";
@@ -58,6 +61,7 @@ const mockedGet = vi.mocked(api.getOpportunity);
 const mockedGetDuplicates = vi.mocked(api.getDuplicates);
 const mockedNotifications = vi.mocked(api.getNotifications);
 const mockedAnalyze = vi.mocked(api.aiAnalyze);
+const mockedGetTenderAnalysis = vi.mocked(api.getTenderAnalysis);
 
 // RTL cannot auto-register cleanup when vitest globals are off.
 afterEach(() => {
@@ -227,6 +231,16 @@ beforeEach(() => {
   mockedGetDuplicates.mockResolvedValue([]);
   mockedNotifications.mockResolvedValue(notifications);
   mockedAnalyze.mockResolvedValue(analysis);
+  mockedGetTenderAnalysis.mockResolvedValue({
+    opportunity_id: 2,
+    status: "not_started",
+    stage: null,
+    error: null,
+    summary: null,
+    fields: {},
+    notes: [],
+    documents: [],
+  });
 });
 
 describe("App browse mode", () => {

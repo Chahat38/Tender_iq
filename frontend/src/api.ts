@@ -17,6 +17,8 @@ import type {
   SearchPage,
   Source,
   SourceCoverage,
+  TenderAnalysisRun,
+  TenderChatResponse,
 } from "./types";
 
 /**
@@ -25,6 +27,16 @@ import type {
  * Override with VITE_API_BASE when the built app is served elsewhere.
  */
 const API_BASE: string = import.meta.env.VITE_API_BASE ?? "/api";
+
+/**
+ * Optional shared token for the on-demand analysis endpoints. It is
+ * empty in normal builds, where the server flag keeps those routes off.
+ */
+const ANALYSIS_TOKEN: string = import.meta.env.VITE_ANALYSIS_TOKEN ?? "";
+
+function analysisHeaders(): Record<string, string> {
+  return ANALYSIS_TOKEN ? { "X-Analysis-Token": ANALYSIS_TOKEN } : {};
+}
 
 /** Error raised for any non-2xx API response. */
 export class ApiError extends Error {
@@ -49,9 +61,13 @@ export function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
 }
 
-async function requestJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+async function requestJson<T>(
+  path: string,
+  signal?: AbortSignal,
+  extraHeaders: Record<string, string> = {},
+): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
-    headers: { Accept: "application/json" },
+    headers: { Accept: "application/json", ...extraHeaders },
     signal,
   });
   if (!response.ok) {
@@ -64,10 +80,15 @@ async function requestJsonPost<T>(
   path: string,
   body: unknown,
   signal?: AbortSignal,
+  extraHeaders: Record<string, string> = {},
 ): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
     method: "POST",
-    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      ...extraHeaders,
+    },
     body: JSON.stringify(body),
     signal,
   });
@@ -442,6 +463,46 @@ export function aiDedup(
     "/ai/dedup",
     { opportunity_ids: opportunityIds },
     signal,
+  );
+}
+
+/** Start reading this tender's page and documents (server flag required). */
+export function startTenderAnalysis(
+  opportunityId: number,
+  force = false,
+  signal?: AbortSignal,
+): Promise<{ opportunity_id: number; status: string; started: boolean }> {
+  return requestJsonPost(
+    `/opportunities/${opportunityId}/analysis`,
+    { force },
+    signal,
+    analysisHeaders(),
+  );
+}
+
+/** Progress and stored result for one selected-tender analysis. */
+export function getTenderAnalysis(
+  opportunityId: number,
+  signal?: AbortSignal,
+): Promise<TenderAnalysisRun> {
+  return requestJson(
+    `/opportunities/${opportunityId}/analysis/run`,
+    signal,
+    analysisHeaders(),
+  );
+}
+
+/** Ask one question from the tender's stored pages only. */
+export function askTenderQuestion(
+  opportunityId: number,
+  question: string,
+  signal?: AbortSignal,
+): Promise<TenderChatResponse> {
+  return requestJsonPost(
+    `/opportunities/${opportunityId}/chat`,
+    { question },
+    signal,
+    analysisHeaders(),
   );
 }
 

@@ -58,6 +58,7 @@ server can be started from any working directory).
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import mimetypes
@@ -83,6 +84,9 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 import ai_endpoints  # noqa: E402
 from ai import Analysis, analyze  # noqa: E402
+from analysis.config import AnalysisSettings  # noqa: E402
+from analysis.jobs import AnalysisJobs  # noqa: E402
+from analysis.pipeline import tender_chat as tender_chat_service  # noqa: E402
 from documents import DOCUMENTS_DIR, resolve_document_path  # noqa: E402
 from registry import SOURCE_CATALOG, SOURCE_REGISTRY  # noqa: E402
 from search import SearchIndex  # noqa: E402
@@ -325,6 +329,20 @@ class AiRfpRequest(BaseModel):
     opportunity_id: int = Field(..., ge=1)
     company_name: str = Field("", max_length=200)
     capabilities: list[str] = Field(default_factory=list, max_length=20)
+
+
+class TenderAnalysisRequest(BaseModel):
+    """Start one selected-tender analysis."""
+
+    force: bool = Field(
+        False, description="Ignore a cached result for the same source material."
+    )
+
+
+class TenderChatRequest(BaseModel):
+    """One question about a selected tender."""
+
+    question: str = Field(..., min_length=2, max_length=2000)
 
 
 class AnalysisOut(BaseModel):
@@ -576,6 +594,19 @@ def _default_db_path() -> str:
     )
 
 
+def _json_object(value: Any) -> dict[str, Any]:
+    """Decode a stored JSON object; malformed or missing data is empty."""
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, str) or not value:
+        return {}
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def _deterministic_summary(row: Mapping[str, Any], analysis: Analysis) -> str:
     """One-sentence fallback summary (used when no LLM is configured)."""
     title = row.get("title") or "A tender notice"
@@ -622,6 +653,9 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             yield
         finally:
             app.state.search_index = None
+            jobs = getattr(app.state, "analysis_jobs", None)
+            if jobs is not None:
+                jobs.shutdown()
             if getattr(app.state, "storage", None) is not None:
                 app.state.storage.close()
                 app.state.storage = None
@@ -652,6 +686,63 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     app.state.storage = None
     app.state.search_index = None
     app.state.rate_state = {}
+
+    def _job_storage() -> Storage:
+        """A separate connection for the background analysis worker."""
+        return Storage(
+            app.state.db_path or _default_db_path(),
+            check_same_thread=False,
+        )
+
+    app.state.analysis_jobs = AnalysisJobs(_job_storage)
+
+    def _require_analysis(request: Request) -> None:
+        """Feature flag and optional shared token for the new endpoints.
+
+        The flag is OFF by default, so the feature is not reachable on a
+        normal deployment. When it is ON and a token is configured, the
+        caller must send ``X-Analysis-Token``. Authentication and quota
+        remain Phase C work.
+        """
+        if not AnalysisSettings.from_env().enabled:
+            raise HTTPException(status_code=404, detail="not found")
+        required = os.environ.get("TENDERSCOUT_ANALYSIS_TOKEN", "")
+        if required:
+            supplied = request.headers.get("x-analysis-token", "")
+            if not supplied or not hmac.compare_digest(supplied, required):
+                raise HTTPException(
+                    status_code=401, detail="invalid analysis token"
+                )
+            return
+        allow_open = os.environ.get(
+            "TENDERSCOUT_ANALYSIS_ALLOW_UNAUTHENTICATED", ""
+        ).lower() in ("1", "true", "yes", "on")
+        if not allow_open:
+            raise HTTPException(
+                status_code=503,
+                detail="analysis token is not configured",
+            )
+
+    def _analysis_payload(row: dict[str, Any]) -> dict[str, Any]:
+        """Stored analysis row as the UI's status/result object."""
+        result = _json_object(row.get("result"))
+        sources = _json_object(row.get("sources"))
+        fields = result.get("fields") if isinstance(result.get("fields"), dict) else {}
+        summary = fields.get("summary") or {}
+        return {
+            "opportunity_id": row.get("opportunity_id"),
+            "status": row.get("status") or "pending",
+            "stage": row.get("stage"),
+            "error": row.get("error_message"),
+            "provider": row.get("provider"),
+            "model": row.get("model"),
+            "updated_at": row.get("updated_at"),
+            "summary": summary.get("value") if isinstance(summary, dict) else None,
+            "fields": fields,
+            "notes": sources.get("notes") or [],
+            "source_url": sources.get("page_url"),
+            "documents": sources.get("documents") or [],
+        }
 
     @app.exception_handler(FtsUnavailableError)
     async def _fts_unavailable_handler(
@@ -1554,6 +1645,128 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                     ),
                 )
         return AnalysisOut(**analysis)
+
+    @app.post("/opportunities/{opportunity_id}/analysis", tags=["analysis"])
+    def start_tender_analysis(
+        request: Request,
+        body: TenderAnalysisRequest,
+        opportunity_id: int = FastAPIPath(..., ge=1),
+    ) -> JSONResponse:
+        """Read this tender's page and documents in the background.
+
+        The URL comes from the stored row; the client sends only the id.
+        Returns 202 at once, then ``GET .../analysis/run`` reports each
+        stage. A second start while a run is active is a no-op.
+        """
+        _require_analysis(request)
+        with data_lock:
+            storage = _get_storage()
+            if storage.get_opportunity(opportunity_id) is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"opportunity {opportunity_id} not found",
+                )
+            already_running = app.state.analysis_jobs.is_running(opportunity_id)
+            if not already_running:
+                storage.upsert_tender_analysis(
+                    opportunity_id, status="pending", stage="queued"
+                )
+        started = app.state.analysis_jobs.start(
+            opportunity_id, force=body.force
+        )
+        return JSONResponse(
+            status_code=202,
+            content={
+                "opportunity_id": opportunity_id,
+                "status": "queued" if started else "running",
+                "started": started,
+            },
+        )
+
+    @app.get("/opportunities/{opportunity_id}/analysis/run", tags=["analysis"])
+    def get_tender_analysis(
+        request: Request,
+        opportunity_id: int = FastAPIPath(..., ge=1),
+    ) -> dict[str, Any]:
+        """Stored progress and result for one selected-tender analysis."""
+        _require_analysis(request)
+        with data_lock:
+            storage = _get_storage()
+            if storage.get_opportunity(opportunity_id) is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"opportunity {opportunity_id} not found",
+                )
+            row = storage.get_tender_analysis(opportunity_id)
+        if row is None:
+            return {
+                "opportunity_id": opportunity_id,
+                "status": "not_started",
+                "stage": None,
+                "error": None,
+                "summary": None,
+                "fields": {},
+                "notes": [],
+                "documents": [],
+            }
+        payload = _analysis_payload(row)
+        payload["running"] = app.state.analysis_jobs.is_running(opportunity_id)
+        return payload
+
+    @app.get("/opportunities/{opportunity_id}/documents", tags=["analysis"])
+    def list_tender_documents(
+        request: Request,
+        opportunity_id: int = FastAPIPath(..., ge=1),
+    ) -> dict[str, Any]:
+        """Document links found for this tender, with access and read state."""
+        _require_analysis(request)
+        with data_lock:
+            storage = _get_storage()
+            if storage.get_opportunity(opportunity_id) is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"opportunity {opportunity_id} not found",
+                )
+            rows = storage.get_documents(opportunity_id)
+        keys = (
+            "id",
+            "url",
+            "filename",
+            "mime_type",
+            "byte_size",
+            "content_hash",
+            "fetched_at",
+            "extraction_status",
+            "page_count",
+            "extraction_method",
+            "discovered_label",
+            "access_status",
+            "access_reason",
+            "discovered_at",
+        )
+        return {
+            "opportunity_id": opportunity_id,
+            "documents": [
+                {key: row.get(key) for key in keys if key in row} for row in rows
+            ],
+        }
+
+    @app.post("/opportunities/{opportunity_id}/chat", tags=["analysis"])
+    def ask_tender_question(
+        request: Request,
+        body: TenderChatRequest,
+        opportunity_id: int = FastAPIPath(..., ge=1),
+    ) -> dict[str, Any]:
+        """Answer one question from this tender's stored pages only."""
+        _require_analysis(request)
+        with data_lock:
+            storage = _get_storage()
+            if storage.get_opportunity(opportunity_id) is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"opportunity {opportunity_id} not found",
+                )
+        return tender_chat_service(storage, opportunity_id, body.question)
 
     @app.get(
         "/opportunities/{opportunity_id}/duplicates",

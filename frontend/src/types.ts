@@ -192,6 +192,61 @@ export interface AiAnalysis {
   red_flags: string[];
 }
 
+/** One field extracted from a tender's own page or documents. */
+export interface TenderAnalysisField {
+  value: string;
+  evidence_quote: string | null;
+  document: string | null;
+  page: number | null;
+  verified: boolean;
+  status: "verified" | "unverified" | "not_found";
+}
+
+/** One document the on-demand analysis tried to read. */
+export interface TenderAnalysisDocument {
+  url: string;
+  label: string | null;
+  name: string;
+  kind: string;
+  status: string;
+  status_reason: string | null;
+  mime_type: string | null;
+  byte_size: number | null;
+  extraction_status?: string | null;
+  extraction_reason?: string | null;
+}
+
+/** GET /opportunities/{id}/analysis/run response. */
+export interface TenderAnalysisRun {
+  opportunity_id: number;
+  status: "not_started" | "pending" | "queued" | "running" | "ready" | "failed";
+  stage: string | null;
+  error: string | null;
+  summary: string | null;
+  fields: Record<string, TenderAnalysisField>;
+  notes: string[];
+  documents: TenderAnalysisDocument[];
+  provider?: string | null;
+  model?: string | null;
+  source_url?: string | null;
+  updated_at?: string | null;
+  running?: boolean;
+}
+
+/** POST /opportunities/{id}/chat response. */
+export interface TenderChatCitation {
+  document: string;
+  page: number;
+  quote: string;
+  verified: boolean;
+}
+
+export interface TenderChatResponse {
+  answer: string;
+  citations: TenderChatCitation[];
+  retrieved: { document: string; page: number; text: string }[];
+}
+
 /** POST /ai/dedup response. */
 export interface AiDedupResult {
   llm_available: boolean;

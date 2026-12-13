@@ -206,22 +206,57 @@ def _labelled_description(soup: BeautifulSoup) -> tuple[bool, str | None]:
 def extract_description(html: str) -> str | None:
     """Return the page description, or None when the page states none.
 
-    Order: a labelled Description field, then the page's own meta
-    description, then the longest real paragraph.
+    Order: a labelled Description field, then the longest real
+    paragraph. The ``<meta description>`` / ``og:description`` tags are
+    NOT used: on real pages (EPADS, PIA, PTCL) they hold the site's
+    tagline ("Public Procurement Regulatory Authority", "Find your
+    flights and exclusive deals"), not the tender.
     """
     soup = BeautifulSoup(html or "", "lxml")
     found, value = _labelled_description(soup)
     if found:
         return value
-    return _meta_description(soup) or _paragraph_description(soup)
+    return _paragraph_description(soup)
+
+
+#: Embedded viewers on these hosts are tracking/ads/social widgets, never
+#: a tender document.
+_EMBED_IGNORED_HOSTS = (
+    "googletagmanager.com", "google-analytics.com", "doubleclick.net",
+    "youtube.com", "youtu.be", "facebook.com", "twitter.com", "google.com",
+)
+
+
+def _is_ignored_embed(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in _EMBED_IGNORED_HOSTS)
+
+
+def embedded_ignored(url: str) -> bool:
+    """Public form of :func:`_is_ignored_embed` for other modules."""
+    return _is_ignored_embed(url)
 
 
 def extract_document_urls(html: str, base_url: str) -> list[str]:
-    """Return absolute document links found in the page, in page order."""
+    """Return absolute document links found in the page, in page order.
+
+    ``<a href>`` links count when the URL looks like a document. An
+    ``<iframe>``/``<embed>``/``<object>`` source counts on its own: a
+    portal that embeds a viewer for the bidding document (EPADS puts
+    ``pa.epads.gov.pk/.../sbd`` in an iframe) has no file extension to
+    recognise, but the embed *is* the document. Tracking and social
+    widgets are ignored.
+    """
     soup = BeautifulSoup(html or "", "lxml")
     urls: list[str] = []
-    for anchor in soup.find_all("a", href=True):
-        href = str(anchor["href"]).strip()
+    for tag in soup.find_all(["a", "iframe", "embed", "object"]):
+        if tag.name == "a":
+            raw = tag.get("href")
+        elif tag.name == "object":
+            raw = tag.get("data")
+        else:
+            raw = tag.get("src")
+        href = str(raw or "").strip()
         if not href or href.startswith("#"):
             continue
         parsed = urlsplit(href)
@@ -230,7 +265,10 @@ def extract_document_urls(html: str, base_url: str) -> list[str]:
         absolute = urljoin(base_url, href)
         if urlsplit(absolute).scheme not in ("http", "https"):
             continue
-        if not looks_like_document(absolute):
+        if tag.name == "a":
+            if not looks_like_document(absolute):
+                continue
+        elif _is_ignored_embed(absolute):
             continue
         urls.append(absolute)
     return list(dict.fromkeys(urls))

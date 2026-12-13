@@ -453,3 +453,66 @@ def test_ops_passes_the_flag_when_on(storage) -> None:
         generic_detail=True,
     )
     assert adapter.seen == {"generic_detail": True}
+
+
+# ----------------------------------------------------------------------
+# embedded document viewers and boilerplate meta tags (real-page findings)
+# ----------------------------------------------------------------------
+
+EPADS_BASE = "https://epads.gov.pk/opportunities/federal/procurements/233733"
+
+
+class TestEmbeddedDocumentsAndMeta:
+    def test_iframe_viewer_is_a_document_link(self) -> None:
+        # EPADS embeds the bidding document: no extension, no download hint.
+        html = (
+            '<div><iframe class="iframe-content" '
+            'src="https://pa.epads.gov.pk/procurement/goods/224366/sbd">'
+            "</iframe></div>"
+        )
+        assert extract_document_urls(html, EPADS_BASE) == [
+            "https://pa.epads.gov.pk/procurement/goods/224366/sbd"
+        ]
+
+    def test_embed_and_object_sources_count_and_stay_in_page_order(self) -> None:
+        html = (
+            '<a href="/files/a.pdf">a</a>'
+            '<embed src="/viewer/b">'
+            '<object data="https://host.example/c"></object>'
+        )
+        assert extract_document_urls(html, EPADS_BASE) == [
+            "https://epads.gov.pk/files/a.pdf",
+            "https://epads.gov.pk/viewer/b",
+            "https://host.example/c",
+        ]
+
+    def test_tracking_iframes_are_never_documents(self) -> None:
+        html = (
+            '<iframe src="https://www.googletagmanager.com/ns.html?id=GTM-X"></iframe>'
+            '<iframe src="https://www.youtube.com/embed/abc"></iframe>'
+            '<iframe src="javascript:void(0)"></iframe>'
+            '<iframe src="#frame"></iframe>'
+        )
+        assert extract_document_urls(html, EPADS_BASE) == []
+
+    def test_duplicate_embed_and_link_collapse(self) -> None:
+        html = (
+            '<a href="https://x.example/doc.pdf">x</a>'
+            '<iframe src="https://x.example/doc.pdf"></iframe>'
+        )
+        assert extract_document_urls(html, EPADS_BASE) == ["https://x.example/doc.pdf"]
+
+    @pytest.mark.parametrize(
+        "tagline",
+        [
+            "Public Procurement Regulatory Authority",
+            "Find your flights and exclusive deals. Discover, book and travel with us.",
+        ],
+    )
+    def test_site_tagline_in_meta_is_not_a_description(self, tagline: str) -> None:
+        html = (
+            f'<html><head><meta name="description" content="{tagline}">'
+            f'<meta property="og:description" content="{tagline}"></head>'
+            "<body><div>Tender page</div></body></html>"
+        )
+        assert extract_description(html) is None
