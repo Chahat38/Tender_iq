@@ -180,9 +180,14 @@ class AjkPpraAdapter(SourceAdapter):
             if a.get("href") and not a["href"].startswith("javascript:")
         ]
 
+        # The Download File cell holds the notice PDF; the row has no HTML
+        # detail page of its own. source_url is therefore the advertisements
+        # page (the procurement the user can open), and the PDF stays in
+        # document_urls. Pointing source_url at the PDF left rows with no
+        # tender page and only a document link.
         return RawListing(
             external_id=external_id,
-            url=doc_urls[0] if doc_urls else f"{self.base_url}{LISTING_PATH}",
+            url=f"{self.base_url}{LISTING_PATH}",
             raw_data={
                 "notice_type": proc_text[: -len(match.group(1))].strip() or None,
                 "title": title,

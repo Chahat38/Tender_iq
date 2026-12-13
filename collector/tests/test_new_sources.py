@@ -10,8 +10,10 @@ from pathlib import Path
 
 import pytest
 from adapters.ndma import NdmaAdapter
+from adapters.pia import PiaAdapter
 from adapters.ptcl import PtclAdapter
 from adapters.world_bank import WorldBankAdapter
+from models import RawListing
 from registry import COVERAGE_STATUSES, SOURCE_CATALOG
 
 
@@ -94,6 +96,65 @@ class TestNdma:
         assert (opportunity.deadline.month, opportunity.deadline.day) == (10, 22)
         assert opportunity.document_urls
         assert opportunity.document_urls[0].endswith(".pdf")
+
+    def test_source_url_is_the_tenders_page_not_the_pdf(
+        self, adapter: NdmaAdapter
+    ) -> None:
+        row = adapter.fetch_listings()[0]
+        assert row.url == "https://ndma.gov.pk/tenders"
+        opportunity = adapter.normalize(row)
+        assert opportunity.source_url == row.url
+        assert opportunity.document_urls[0] != opportunity.source_url
+
+
+class TestPia:
+    @pytest.fixture()
+    def adapter(self) -> PiaAdapter:
+        return PiaAdapter(offline=True)
+
+    @pytest.fixture()
+    def detail_html(self) -> str:
+        return (
+            Path(__file__).resolve().parents[1]
+            / "fixtures"
+            / "pia_detail_1104.html"
+        ).read_text(encoding="utf-8")
+
+    def test_detail_parser_finds_the_tender_pdf(self, detail_html) -> None:
+        data = PiaAdapter._parse_detail(
+            detail_html,
+            "https://piac.com.pk/corporate/business-with-pia/tenders/1104",
+        )
+        assert data["document_urls"] == [
+            "https://piac.com.pk/corporate/images/tenders/2026/Dec/"
+            "786%20CIP%20LOUNGE%20LHE%20RFP.pdf"
+        ]
+
+    def test_detail_parser_keeps_only_document_links(self, detail_html) -> None:
+        data = PiaAdapter._parse_detail(detail_html, "https://piac.com.pk/tenders/1104")
+        assert len(data["document_urls"]) == 1
+
+    def test_detail_variant_keeps_the_listing_identity(self, adapter, detail_html) -> None:
+        url = "https://piac.com.pk/corporate/business-with-pia/tenders/1104"
+        raw = RawListing(
+            external_id="PIA-1104",
+            url=url,
+            raw_data=PiaAdapter._parse_detail(detail_html, url),
+        )
+        detail = adapter.normalize_detail(raw)
+        assert detail.external_id == "PIA-1104"
+        assert detail.source_url == url
+        assert detail.source_name == "PIA Tenders"
+        assert detail.document_urls == [
+            "https://piac.com.pk/corporate/images/tenders/2026/Dec/"
+            "786%20CIP%20LOUNGE%20LHE%20RFP.pdf"
+        ]
+        # The page states no description of its own; the meta tag is the
+        # PIA site tagline and is not used.
+        assert detail.description is None
+
+    def test_detail_enrichment_is_enabled(self, adapter) -> None:
+        assert adapter.supports_detail_enrichment() is True
 
 
 class TestWorldBank:

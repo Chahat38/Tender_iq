@@ -231,6 +231,39 @@ class SourceAdapter(ABC):
             title=listing.title,
         )
 
+    def prefer_uncovered_listings(
+        self,
+        listings: list[RawListing],
+        storage: Storage,
+        source_id: int | None,
+    ) -> list[RawListing]:
+        """Put listings with no stored documents first, for ``enrich_limit``.
+
+        ``enrich_limit`` is a cap on detail fetches per run. Taking the
+        listings in listing order spent the cap on the same first rows
+        every run, so documents that live only on detail pages were
+        collected for a handful of tenders and never for the rest.
+
+        This orders the fetch instead: rows with no stored document come
+        first (rows with no description before rows that already have
+        one), then the rest, each group in listing order. It is the
+        no-schema fallback: it cannot tell "page has no documents" from
+        "page not fetched yet", so a tender with no attachment keeps
+        returning to the front of the queue.
+        """
+        if source_id is None:
+            return listings
+        coverage = storage.detail_coverage(source_id)
+
+        def key(item: tuple[int, RawListing]) -> tuple[int, int, int]:
+            index, raw = item
+            has_description, has_documents = coverage.get(
+                raw.external_id, (False, False)
+            )
+            return (1 if has_documents else 0, 1 if has_description else 0, index)
+
+        return [raw for _, raw in sorted(enumerate(listings), key=key)]
+
     def enrich_listing(self, raw: RawListing) -> NormalizedOpportunity | None:
         """Fetch and parse the detail page for one listing raw.
 
@@ -298,6 +331,8 @@ class SourceAdapter(ABC):
 
         own_detail = enrich_details and self.supports_detail_enrichment()
         generic = generic_detail and not self.supports_detail_enrichment()
+        if (own_detail or generic) and enrich_limit is not None and storage is not None:
+            listings = self.prefer_uncovered_listings(listings, storage, source_id)
         detail_urls = shared_urls(listings) if generic else frozenset()
         detail_fetches = 0
         for raw in listings:

@@ -14,7 +14,11 @@ from datetime import datetime, timezone
 import pytest
 from models import NormalizedOpportunity
 from storage import Storage
-from storage_common import normalize_document_url, plan_document_sync
+from storage_common import (
+    filename_from_url,
+    normalize_document_url,
+    plan_document_sync,
+)
 
 DEADLINE = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 SOURCE = "Doc Sync Source"
@@ -273,6 +277,23 @@ def test_trailing_slash_url_keeps_the_existing_row(storage, source_id) -> None:
 # ----------------------------------------------------------------------
 # Planner (pure function shared by both backends)
 # ----------------------------------------------------------------------
+def test_ppra_file_parameter_gives_the_real_name() -> None:
+    encoded = "dGVuZGVyX2F0dGFjaG1lbnRzL2JvYV9ib3EuUERG"
+    assert filename_from_url(f"https://epms.ppra.gov.pk/pdf?file={encoded}") == "boa_boq.PDF"
+
+
+def test_a_plain_file_url_keeps_its_name_without_the_query() -> None:
+    assert filename_from_url("https://x.example/docs/a%20b.pdf?x=1#p2") == "a b.pdf"
+
+
+def test_a_query_that_is_not_base64_falls_back_to_the_path() -> None:
+    assert filename_from_url("https://x.example/download?file=%%%") == "download"
+
+
+def test_an_empty_url_has_no_name() -> None:
+    assert filename_from_url("") is None
+
+
 def test_planner_deduplicates_incoming_urls() -> None:
     plan = plan_document_sync([], ["https://x.example/a.pdf", "https://X.example/a.pdf/#p1"])
     assert plan["insert"] == ["https://x.example/a.pdf"]

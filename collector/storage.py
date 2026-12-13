@@ -839,6 +839,31 @@ class Storage:
             )
         return report
 
+    def detail_coverage(self, source_id: int) -> dict[str, tuple[bool, bool]]:
+        """Return ``external_id -> (has description, has documents)``.
+
+        Used to order detail-page fetches so the per-run cap covers
+        rows without stored documents first (see
+        :meth:`~adapters.base.SourceAdapter.prefer_uncovered_listings`).
+        """
+        rows = self.conn.execute(
+            "SELECT o.external_id, "
+            "CASE WHEN o.description IS NOT NULL "
+            "AND TRIM(o.description) != '' THEN 1 ELSE 0 END AS has_description, "
+            "CASE WHEN COUNT(d.id) > 0 THEN 1 ELSE 0 END AS has_documents "
+            "FROM opportunities o "
+            "LEFT JOIN opportunity_documents d ON d.opportunity_id = o.id "
+            "WHERE o.source_id = ? GROUP BY o.id",
+            (source_id,),
+        ).fetchall()
+        return {
+            str(row["external_id"]): (
+                bool(row["has_description"]),
+                bool(row["has_documents"]),
+            )
+            for row in rows
+        }
+
     def _record_update(
         self,
         opportunity_id: int,

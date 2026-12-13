@@ -137,14 +137,18 @@ class NdmaAdapter(SourceAdapter):
         external_id = _pdf_external_id(url)
         if external_id is None:
             return None
+        document_url = url
 
         submission = card.find(attrs={"data-label": "Submission Date"})
         opening = card.find(attrs={"data-label": "Opening Date"})
         status = card.select_one(".tender-badge")
+        # The card links straight to the notice PDF and has no HTML detail
+        # page. source_url is the tenders page; the PDF is the document.
         return RawListing(
             external_id=external_id,
-            url=url,
+            url=f"{self.base_url}{LISTING_PATH}",
             raw_data={
+                "document_url": document_url,
                 "title": title,
                 "submission_text": (
                     _clean(submission.get_text(" ", strip=True))
@@ -182,8 +186,10 @@ class NdmaAdapter(SourceAdapter):
             province=None,
             category=None,
             procurement_type=None,
-            document_urls=[raw.url],
+            document_urls=self.extract_documents(raw),
         )
 
     def extract_documents(self, raw: RawListing) -> list[str]:
-        return [raw.url] if raw.url.lower().endswith(".pdf") else []
+        """The card's notice PDF, which is the document, not the page."""
+        url = (raw.raw_data or {}).get("document_url")
+        return [url] if url and url.lower().endswith(".pdf") else []

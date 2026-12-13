@@ -7,10 +7,12 @@ rules, two sets of SQL).
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
 from models import NormalizedOpportunity
 
@@ -58,9 +60,46 @@ def db_value(value: Any) -> Any:
     return value
 
 
+#: Query parameters that can carry the real file name.
+_NAME_PARAMS = ("file", "filename", "document", "name")
+
+
+def _base64_file_name(value: str) -> str | None:
+    """Decode a base64 ``file=`` parameter into a file name, or None.
+
+    PPRA EPMS serves documents as ``/pdf?file=<base64 path>``; the real
+    name is only inside that parameter. Anything that does not decode to
+    a plain, printable name is rejected, never guessed.
+    """
+    raw = unquote(value).strip()
+    if not raw:
+        return None
+    padded = raw + "=" * (-len(raw) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(padded).decode("utf-8")
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return None
+    name = decoded.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if not name or len(name) > 120 or not name.isprintable():
+        return None
+    return name
+
+
 def filename_from_url(url: str) -> str | None:
-    """Best-effort filename extracted from a document URL."""
-    name = url.rstrip("/").rsplit("/", 1)[-1]
+    """Best-effort file name for a document URL, never including a query.
+
+    A ``file=``-style parameter wins when it decodes to a name (PPRA's
+    ``/pdf?file=dGVuZGVyX2RvY3MvYm9xLnBkZg==`` becomes ``boq.pdf``).
+    Otherwise the last path segment is used, without the query string.
+    """
+    parts = urlsplit(url or "")
+    for key in _NAME_PARAMS:
+        values = parse_qs(parts.query).get(key)
+        if values:
+            decoded = _base64_file_name(values[0])
+            if decoded:
+                return decoded
+    name = unquote(parts.path.rstrip("/").rsplit("/", 1)[-1])
     return name or None
 
 

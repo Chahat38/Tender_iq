@@ -45,10 +45,10 @@ class TestListingParse:
         ids = [row.external_id for row in rows]
         assert len(set(ids)) == len(ids)
 
-    def test_source_url_joins_the_download_pdf(self, adapter) -> None:
+    def test_source_url_is_the_advertisements_page(self, adapter) -> None:
         first = _parse(adapter, "ajk_advertisements.html")[0]
-        assert first.url.startswith(f"{BASE_URL}/uploadfiles/")
-        assert first.url.endswith(".pdf")
+        assert first.url == f"{BASE_URL}{LISTING_PATH}"
+        assert not first.url.lower().endswith(".pdf")
 
     def test_missing_headers_raise(self, adapter) -> None:
         html = "<table><tr><th>Nope</th></tr></table>"
@@ -93,10 +93,12 @@ class TestNormalize:
         assert opp.category is None
         assert opp.description is None
 
-    def test_notice_pdf_is_both_url_and_document(self, normalized) -> None:
+    def test_notice_pdf_is_a_document_not_the_source_url(self, normalized) -> None:
         opp, _ = normalized
         assert len(opp.document_urls) == 1
-        assert opp.document_urls[0] == opp.source_url
+        assert opp.document_urls[0].endswith(".pdf")
+        assert opp.document_urls[0] != opp.source_url
+        assert opp.source_url == f"{BASE_URL}{LISTING_PATH}"
 
 
 class TestRunOffline:

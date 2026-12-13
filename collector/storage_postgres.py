@@ -570,6 +570,28 @@ class PostgresStorage:
             rows = cur.fetchall()
         return [row["url"] for row in rows]
 
+    def detail_coverage(self, source_id: int) -> dict[str, tuple[bool, bool]]:
+        """Return ``external_id -> (has description, has documents)`` (parity)."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT o.external_id, "
+                "CASE WHEN o.description IS NOT NULL "
+                "AND TRIM(o.description) != '' THEN 1 ELSE 0 END AS has_description, "
+                "CASE WHEN COUNT(d.id) > 0 THEN 1 ELSE 0 END AS has_documents "
+                "FROM opportunities o "
+                "LEFT JOIN opportunity_documents d ON d.opportunity_id = o.id "
+                "WHERE o.source_id = %s GROUP BY o.id",
+                (source_id,),
+            )
+            rows = cur.fetchall()
+        return {
+            str(row["external_id"]): (
+                bool(row["has_description"]),
+                bool(row["has_documents"]),
+            )
+            for row in rows
+        }
+
     def _sync_documents(
         self, cur: Any, opportunity_id: int, urls: list[str]
     ) -> dict[str, Any]:

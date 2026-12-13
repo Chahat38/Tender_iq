@@ -18,7 +18,10 @@ no rule touching the tenders path; PoliteClient's robots gate passes):
   renumbering of the first column;
 * the listing carries no city, category or procurement type - the rows
   are PIA-HQ (Karachi) centred but departments may embed their station;
-  detail pages are not fetched (listing-only, same as EPADS).
+* the listing carries no document link. The detail page states no
+  description (its meta description is the site tagline) but it does
+  hold the tender PDF as a plain ``<a href>``, so the detail page is
+  read for document links only.
 
 Offline mode reads ``pia_tenders*.html`` fixtures instead.
 """
@@ -37,6 +40,7 @@ from dateutil.tz import gettz
 from models import NormalizedOpportunity, RawListing
 
 from .base import FIXTURES_DIR, SourceAdapter
+from .detail_generic import extract_document_urls
 
 logger = logging.getLogger(__name__)
 
@@ -191,5 +195,50 @@ class PiaAdapter(SourceAdapter):
         )
 
     def extract_documents(self, raw: RawListing) -> list[str]:
-        """Listing rows expose no direct document files yet."""
+        """The listing rows carry no document files; the detail page does."""
         return []
+
+    # ------------------------------------------------------------------
+    # detail pages
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_detail(html: str, url: str) -> dict:
+        """Read the tender-document links from one PIA detail page.
+
+        Verified on the real page (2026-12-13): the tender PDF is a plain
+        ``<a href>`` under ``/corporate/images/tenders/``; the page states
+        no description of its own, and its meta description is the site
+        tagline, so no description is read here.
+        """
+        return {"document_urls": extract_document_urls(html, url)}
+
+    def fetch_opportunity(self, external_id: str) -> RawListing:
+        """Fetch one PIA detail page and collect its document links."""
+        tender_id = external_id.removeprefix(_ID_PREFIX)
+        url = f"{self.base_url}{_DETAIL_HREF}{tender_id}"
+        return RawListing(
+            external_id=external_id,
+            url=url,
+            raw_data=self._parse_detail(self.get_html(url), url),
+        )
+
+    def normalize_detail(self, raw: RawListing) -> NormalizedOpportunity:
+        """Build the detail variant: same identity, documents from the page."""
+        data = raw.raw_data or {}
+        return NormalizedOpportunity(
+            external_id=raw.external_id,
+            reference_number=None,
+            title=None,
+            organization=None,
+            description=None,
+            source_url=raw.url,
+            source_name=self.source_name,
+            published_at=None,
+            deadline=None,
+            location=None,
+            province=None,
+            category=None,
+            procurement_type=None,
+            document_urls=list(data.get("document_urls") or []),
+        )
