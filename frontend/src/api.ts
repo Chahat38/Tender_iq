@@ -500,7 +500,7 @@ export function askTenderQuestion(
 ): Promise<TenderChatResponse> {
   return requestJsonPost(
     `/opportunities/${opportunityId}/chat`,
-    { question },
+    { question, user_id: deviceUserId() },
     signal,
     analysisHeaders(),
   );

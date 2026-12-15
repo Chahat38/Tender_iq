@@ -50,6 +50,23 @@ function isUnavailable(err: unknown): boolean {
 
 const RUNNING_STATUSES = new Set(["queued", "pending", "running"]);
 
+const STAGE_LABELS: Record<string, string> = {
+  queued: "queued",
+  discovering: "scraping the source page",
+  fetching_documents: "downloading documents",
+  reading_documents: "extracting document text and page numbers",
+  embedding_documents: "building embeddings",
+  analyzing: "analyzing with the model",
+  done: "complete",
+};
+
+function stageText(stage: string | null): string | null {
+  if (!stage) {
+    return null;
+  }
+  return STAGE_LABELS[stage] ?? stage.replace(/_/g, " ");
+}
+
 /** AI assistant for one tender, shown beside the record in a copilot column. */
 export function AiAssistPanel({ opportunityId, duplicates }: AiAssistPanelProps) {
   const [analysis, setAnalysis] = useState<AiAnalysis | null>(null);
@@ -71,7 +88,9 @@ export function AiAssistPanel({ opportunityId, duplicates }: AiAssistPanelProps)
   const [deepError, setDeepError] = useState<string | null>(null);
   const [deepStarting, setDeepStarting] = useState(false);
   const [question, setQuestion] = useState("");
-  const [chat, setChat] = useState<TenderChatResponse | null>(null);
+  const [chatTurns, setChatTurns] = useState<
+    { question: string; response: TenderChatResponse }[]
+  >([]);
   const [chatting, setChatting] = useState(false);
 
   const duplicateIds = duplicates.map((duplicate) => duplicate.id);
@@ -79,6 +98,11 @@ export function AiAssistPanel({ opportunityId, duplicates }: AiAssistPanelProps)
     deepStarting ||
     (deep !== null &&
       (deep.running === true || RUNNING_STATUSES.has(deep.status)));
+
+  useEffect(() => {
+    setChatTurns([]);
+    setQuestion("");
+  }, [opportunityId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -175,7 +199,10 @@ export function AiAssistPanel({ opportunityId, duplicates }: AiAssistPanelProps)
     setChatting(true);
     setDeepError(null);
     askTenderQuestion(opportunityId, text)
-      .then(setChat)
+      .then((result) => {
+        setChatTurns((turns) => [...turns, { question: text, response: result }]);
+        setQuestion("");
+      })
       .catch((err: unknown) => setDeepError(errorText(err)))
       .finally(() => setChatting(false));
   }
@@ -299,8 +326,8 @@ export function AiAssistPanel({ opportunityId, duplicates }: AiAssistPanelProps)
           ) : null}
           {deepRunning ? (
             <p role="status" className="mt-3 text-sm text-slate-300">
-              {deep?.stage
-                ? `Working: ${deep.stage.replace(/_/g, " ")}…`
+              {stageText(deep?.stage ?? null)
+                ? `Working: ${stageText(deep?.stage ?? null)}…`
                 : "Starting the document read…"}
             </p>
           ) : null}
@@ -341,6 +368,19 @@ export function AiAssistPanel({ opportunityId, duplicates }: AiAssistPanelProps)
                         <p className="mt-1 text-[11px] text-slate-500">
                           “{field.evidence_quote}” — {field.document} p.
                           {field.page}
+                          {field.source_url ? (
+                            <>
+                              {" "}
+                              <a
+                                href={field.source_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="text-sky-400 hover:underline"
+                              >
+                                source ↗
+                              </a>
+                            </>
+                          ) : null}
                         </p>
                       ) : field.status === "unverified" ? (
                         <p className="mt-1 text-[11px] text-amber-400">
@@ -398,17 +438,42 @@ export function AiAssistPanel({ opportunityId, duplicates }: AiAssistPanelProps)
                   </button>
                 </div>
               </form>
-              {chat !== null ? (
-                <div className="rounded-lg border border-slate-700 bg-slate-900/60 p-3">
-                  <p className="text-sm text-slate-200">{chat.answer}</p>
-                  {chat.citations.map((citation, index) => (
-                    <p
-                      key={index}
-                      className="mt-1 text-[11px] text-slate-500"
+              {chatTurns.length > 0 ? (
+                <div className="space-y-2">
+                  {chatTurns.map((turn, turnIndex) => (
+                    <div
+                      key={turnIndex}
+                      className="rounded-lg border border-slate-700 bg-slate-900/60 p-3"
                     >
-                      “{citation.quote}” — {citation.document} p.
-                      {citation.page}
-                    </p>
+                      <p className="text-xs font-medium text-slate-400">
+                        {turn.question}
+                      </p>
+                      <p className="mt-1 whitespace-pre-line text-sm text-slate-200">
+                        {turn.response.answer}
+                      </p>
+                      {turn.response.citations.map((citation, index) => (
+                        <p
+                          key={index}
+                          className="mt-1 text-[11px] text-slate-500"
+                        >
+                          “{citation.quote}” — {citation.document} p.
+                          {citation.page}
+                          {citation.source_url ? (
+                            <>
+                              {" "}
+                              <a
+                                href={citation.source_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="text-sky-400 hover:underline"
+                              >
+                                source ↗
+                              </a>
+                            </>
+                          ) : null}
+                        </p>
+                      ))}
+                    </div>
                   ))}
                 </div>
               ) : null}

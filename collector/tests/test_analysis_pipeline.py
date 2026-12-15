@@ -7,6 +7,7 @@ production database or the documents folder.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timezone
 
@@ -18,10 +19,16 @@ from analysis.analyze import (
     deterministic_fields,
     validate_quote,
 )
-from analysis.chat import answer_question, build_chunks
+from analysis.chat import _select_hits, answer_question, build_chunks, is_broad_question
 from analysis.config import AnalysisSettings
-from analysis.discover import DocumentCandidate, discover, html_text, label_value_fields
-from analysis.extract import extract_document
+from analysis.discover import (
+    DocumentCandidate,
+    discover,
+    html_text,
+    label_value_fields,
+    linked_documents,
+)
+from analysis.extract import ExtractedDocument, extract_document
 from analysis.fetch_docs import (
     STATUS_BLOCKED,
     STATUS_ERROR,
@@ -31,8 +38,9 @@ from analysis.fetch_docs import (
     host_allowed,
     source_family,
 )
-from analysis.pipeline import analyze_opportunity, tender_chat
+from analysis.pipeline import _document_name, analyze_opportunity, tender_chat
 from analysis.providers import ProviderError, ProviderSettings, ask_json
+from documents import PageText
 from http_client import RobotsDisallowedError
 from models import NormalizedOpportunity
 from storage import Storage
@@ -108,14 +116,29 @@ class FakeTransport:
 
     def post(self, url, **kwargs):  # noqa: ANN001, ANN003
         self.calls.append({"url": url, **kwargs})
-        content = json.dumps(self.payload)
-        if "generateContent" in url:
-            body = {
-                "candidates": [{"content": {"parts": [{"text": content}]}}],
-                "usageMetadata": {"totalTokenCount": 42},
-            }
+        if "batchEmbedContents" in url:
+            requests = (kwargs.get("json") or {}).get("requests") or []
+            embeddings = []
+            for request in requests:
+                text = ""
+                try:
+                    text = request["content"]["parts"][0]["text"]
+                except (KeyError, IndexError, TypeError):
+                    pass
+                digest = hashlib.sha256(text.encode("utf-8")).digest()
+                embeddings.append(
+                    {"values": [(b - 127.5) / 127.5 for b in digest]}
+                )
+            body = {"embeddings": embeddings}
         else:
-            body = {"choices": [{"message": {"content": content}}]}
+            content = json.dumps(self.payload)
+            if "generateContent" in url:
+                body = {
+                    "candidates": [{"content": {"parts": [{"text": content}]}}],
+                    "usageMetadata": {"totalTokenCount": 42},
+                }
+            else:
+                body = {"choices": [{"message": {"content": content}}]}
         return FakeResponse(status_code=200, content=json.dumps(body).encode(), text="")
 
 
@@ -183,6 +206,20 @@ def test_html_text_drops_navigation_and_scripts() -> None:
 def test_label_value_fields_reads_table_rows() -> None:
     pairs = dict(label_value_fields(PAGE_HTML))
     assert pairs["closing date"].startswith("Monday, January 15, 2027")
+
+
+def test_linked_documents_finds_the_pdf_inside_an_epads_viewer() -> None:
+    html = (
+        '<a class="btn" href="/procurement/SBD/p233733/bidding-document.pdf'
+        '?download=true">Download Document</a>'
+    )
+    found = linked_documents(
+        html, "https://pa.epads.gov.pk/procurement/goods/224366/sbd"
+    )
+    assert [item.url for item in found] == [
+        "https://pa.epads.gov.pk/procurement/SBD/p233733/bidding-document.pdf?download=true"
+    ]
+    assert found[0].label == "Download Document"
 
 
 # ---------------------------------------------------------------------------
@@ -537,8 +574,56 @@ def test_chat_normalizes_a_page_header_in_the_document_name(
     assert result["citations"][0]["verified"] is True
 
 
+def test_deterministic_fields_read_specifications_and_delivery_schedule() -> None:
+    sources = [
+        (
+            "Tender page",
+            1,
+            "Delivery Period: 60 days Technical Specification: Core i5 laptops",
+        )
+    ]
+    result = deterministic_fields(
+        [
+            ("Delivery Period", "60 days"),
+            ("Technical Specification", "Core i5 laptops"),
+        ],
+        sources,
+    )
+    assert result.fields["delivery_schedule"]["value"] == "60 days"
+    assert result.fields["specifications"]["value"] == "Core i5 laptops"
+    assert result.fields["delivery_schedule"]["status"] == "verified"
+
+
+def test_default_limits_cover_a_303_page_tender_package() -> None:
+    from analysis.analyze import render_sources
+
+    settings = AnalysisSettings()
+    assert settings.max_pages >= 1000
+    assert settings.max_prompt_chars >= 1_000_000
+    sources = [
+        ("SBD.pdf", page, "tender clause text " * 100)
+        for page in range(1, 304)
+    ]
+    rendered = render_sources(sources, cap=settings.max_prompt_chars)
+    assert len(rendered) > 400_000
+    assert "PAGE 303" in rendered
+
+
+def test_document_citations_use_file_name_for_generic_labels() -> None:
+    url = "https://pa.epads.gov.pk/procurement/SBD/p233733/bidding-document.pdf?download=true"
+    assert _document_name(url, "Download Document") == "bidding-document.pdf"
+    assert _document_name(url, "Annexure A") == "Annexure A"
+
+
 def test_chat_without_retrieval_says_not_found() -> None:
     result = answer_question("what is the moon made of", [("Tender page", 1, "laptops")])
+    assert result["answer"] == NOT_FOUND
+    assert result["citations"] == []
+
+
+def test_chat_without_a_verified_citation_says_not_found(gemini_env) -> None:
+    transport = FakeTransport({"answer": "Ten years.", "citations": []})
+    result = answer_question("experience", SOURCES, transport=transport)
     assert result["answer"] == NOT_FOUND
     assert result["citations"] == []
 
@@ -564,6 +649,68 @@ def test_chat_returns_verified_citation(storage, opportunity_id, gemini_env) -> 
     assert [item["role"] for item in history][-2:] == ["user", "assistant"]
 
 
+def test_broad_question_retrieves_chunks_across_pages() -> None:
+    page_texts = [
+        ("SBD.pdf", page, f"General clause {page} " + "lorem ipsum " * 120)
+        for page in range(1, 8)
+    ]
+    chunks = build_chunks(page_texts)
+    assert is_broad_question("Summarize the document") is True
+    hits = _select_hits(chunks, "Summarize the document", None)
+    assert len(hits) >= 4
+    assert {hit.page for hit in hits} == {1, 2, 3, 4, 5, 6, 7}
+
+
+def test_follow_up_question_uses_history_for_retrieval_and_prompt(gemini_env) -> None:
+    transport = FakeTransport(
+        {
+            "answer": "The bid security is 2 percent of the estimated cost.",
+            "citations": [
+                {
+                    "document": "Tender page",
+                    "page": 1,
+                    "quote": "The bid security is 2 percent of the estimated cost.",
+                }
+            ],
+        }
+    )
+    history = [
+        {"role": "user", "message": "What is the bid security?"},
+        {"role": "assistant", "message": "The bid security is 2 percent."},
+    ]
+    result = answer_question(
+        "And what about that?",
+        SOURCES,
+        transport=transport,
+        history=history,
+    )
+    assert result["citations"][0]["verified"] is True
+    prompt = str(transport.calls[0]["json"]["contents"][0]["parts"][0]["text"])
+    assert "CONVERSATION HISTORY" in prompt
+    assert "What is the bid security?" in prompt
+
+
+def test_existing_chat_table_is_migrated_with_user_id(tmp_path) -> None:
+    db_path = tmp_path / "old.db"
+    old = Storage(db_path)
+    old.conn.execute("DROP INDEX idx_tender_chat_user")
+    old.conn.execute("ALTER TABLE tender_chat_messages DROP COLUMN user_id")
+    old.conn.commit()
+    old.close()
+
+    reopened = Storage(db_path)
+    try:
+        columns = {
+            row["name"]
+            for row in reopened.conn.execute(
+                "PRAGMA table_info(tender_chat_messages)"
+            )
+        }
+        assert "user_id" in columns
+    finally:
+        reopened.close()
+
+
 def test_chunks_keep_page_numbers() -> None:
     chunks = build_chunks([("a.pdf", 7, "word " * 200)])
     assert all(chunk.document == "a.pdf" and chunk.page == 7 for chunk in chunks)
@@ -579,3 +726,288 @@ def test_document_rows_are_stored_without_files(storage, opportunity_id, gemini_
 
 def test_looks_like_document_helper_still_matches_download_endpoints() -> None:
     assert looks_like_document("https://epms.ppra.gov.pk/pdf?file=abc")
+
+
+# ---------------------------------------------------------------------------
+# RAG chunks, embeddings, reuse, source URLs
+# ---------------------------------------------------------------------------
+
+
+def _fake_extract(*_args, **_kwargs) -> ExtractedDocument:
+    return ExtractedDocument(
+        pages=[
+            PageText(
+                1,
+                "Bids are invited from registered firms for the supply of 200 "
+                "laptops. The bid security is 2 percent of the estimated cost.",
+                "text",
+            )
+        ],
+        method="text",
+        status="ok",
+    )
+
+
+def _model_payload() -> dict:
+    return {
+        "summary": {
+            "value": "Supply of 200 laptops for a federal directorate.",
+            "evidence_quote": "Bids are invited from registered firms for the supply of 200 laptops.",
+            "document": "Tender page",
+            "page": 1,
+        },
+        "bid_security": {
+            "value": "2 percent of estimated cost",
+            "evidence_quote": "The bid security is 2 percent of the estimated cost.",
+            "document": "Tender page",
+            "page": 1,
+        },
+    }
+
+
+def test_pipeline_stores_chunks_embeddings_and_reuses_unchanged(
+    storage, opportunity_id, gemini_env, monkeypatch
+) -> None:
+    monkeypatch.setattr("analysis.pipeline.extract_document", _fake_extract)
+    transport = FakeTransport(_model_payload())
+    first = _run(storage, opportunity_id, transport)
+    assert first["status"] == "ready"
+    assert first["fields"]["bid_security"]["source_url"] == SOURCE_URL
+
+    chunks = storage.get_tender_document_chunks(opportunity_id)
+    assert chunks
+    assert all(row["embedding"] for row in chunks)
+    assert {row["source_url"] for row in chunks} == {SBD_URL}
+    assert sum("batchEmbedContents" in call["url"] for call in transport.calls) == 1
+    assert sum("generateContent" in call["url"] for call in transport.calls) == 1
+
+    calls_after_first = len(transport.calls)
+    second = _run(storage, opportunity_id, transport)
+    assert second.get("cached") is True
+    assert second["documents"][0].get("reused") is True
+    assert len(transport.calls) == calls_after_first
+    assert storage.get_tender_analysis(opportunity_id)["status"] == "ready"
+
+
+def test_pipeline_reprocesses_only_a_changed_document(
+    storage, opportunity_id, gemini_env, monkeypatch
+) -> None:
+    monkeypatch.setattr("analysis.pipeline.extract_document", _fake_extract)
+    transport = FakeTransport(_model_payload())
+    first = _run(storage, opportunity_id, transport)
+    assert first["status"] == "ready"
+    calls_after_first = len(transport.calls)
+
+    changed_client = FakeClient(
+        {
+            SOURCE_URL: FakeResponse(text=PAGE_HTML, url=SOURCE_URL),
+            SBD_URL: FakeResponse(
+                content=b"%PDF-1.4 changed",
+                headers={"Content-Type": "application/pdf"},
+            ),
+        }
+    )
+    changed = analyze_opportunity(
+        storage,
+        opportunity_id,
+        client=changed_client,
+        transport=transport,
+        use_ocr=False,
+    )
+    assert not changed.get("cached")
+    assert changed["documents"][0].get("reused") is False
+    assert len(transport.calls) > calls_after_first
+    assert storage.get_tender_document_chunks(opportunity_id)
+
+
+def test_tender_chat_uses_embeddings_and_includes_source_url(
+    storage, opportunity_id, gemini_env, monkeypatch
+) -> None:
+    monkeypatch.setattr("analysis.pipeline.extract_document", _fake_extract)
+    assert _run(storage, opportunity_id, FakeTransport(_model_payload()))["status"] == "ready"
+    chat_transport = FakeTransport(
+        {
+            "answer": "The bid security is 2 percent of the estimated cost.",
+            "citations": [
+                {
+                    "document": "Embedded document viewer",
+                    "page": 1,
+                    "quote": "The bid security is 2 percent of the estimated cost.",
+                }
+            ],
+        }
+    )
+    result = tender_chat(
+        storage,
+        opportunity_id,
+        "What is the bid security?",
+        transport=chat_transport,
+        embedding_transport=chat_transport,
+    )
+    assert result["answer"] == "The bid security is 2 percent of the estimated cost."
+    citation = result["citations"][0]
+    assert citation["document"] == "Embedded document viewer"
+    assert citation["page"] == 1
+    assert citation["source_url"] == SBD_URL
+    assert citation["verified"] is True
+    assert any("batchEmbedContents" in call["url"] for call in chat_transport.calls)
+
+
+def test_tender_chat_absent_question_stays_not_found_with_chunks(
+    storage, opportunity_id, gemini_env, monkeypatch
+) -> None:
+    monkeypatch.setattr("analysis.pipeline.extract_document", _fake_extract)
+    assert _run(storage, opportunity_id, FakeTransport(_model_payload()))["status"] == "ready"
+    chat_transport = FakeTransport({"answer": "must not be used", "citations": []})
+    result = tender_chat(
+        storage,
+        opportunity_id,
+        "What is the serial number of the manufactured device?",
+        transport=chat_transport,
+        embedding_transport=chat_transport,
+    )
+    assert result["answer"] == NOT_FOUND
+    assert result["citations"] == []
+    assert not any("generateContent" in call["url"] for call in chat_transport.calls)
+
+
+def test_tender_chat_keeps_separate_history_per_user(
+    storage, opportunity_id, gemini_env, monkeypatch
+) -> None:
+    monkeypatch.setattr("analysis.pipeline.extract_document", _fake_extract)
+    assert _run(storage, opportunity_id, FakeTransport(_model_payload()))["status"] == "ready"
+    answer = {
+        "answer": "The bid security is 2 percent of the estimated cost.",
+        "citations": [
+            {
+                "document": "Embedded document viewer",
+                "page": 1,
+                "quote": "The bid security is 2 percent of the estimated cost.",
+            }
+        ],
+    }
+    first = tender_chat(
+        storage,
+        opportunity_id,
+        "What is the bid security?",
+        transport=FakeTransport(answer),
+        user_id="device-a",
+    )
+    second = tender_chat(
+        storage,
+        opportunity_id,
+        "Bid security amount?",
+        transport=FakeTransport(answer),
+        user_id="device-b",
+    )
+    assert len(first["history"]) == 2
+    assert len(second["history"]) == 2
+    a_messages = storage.list_tender_chat_messages(
+        opportunity_id, user_id="device-a"
+    )
+    b_messages = storage.list_tender_chat_messages(
+        opportunity_id, user_id="device-b"
+    )
+    assert [item["message"] for item in a_messages if item["role"] == "user"] == [
+        "What is the bid security?"
+    ]
+    assert [item["message"] for item in b_messages if item["role"] == "user"] == [
+        "Bid security amount?"
+    ]
+    assert len(storage.list_tender_chat_messages(opportunity_id)) == 4
+
+
+def test_pipeline_handles_multiple_attachments_and_new_documents(
+    storage, opportunity_id, gemini_env, monkeypatch
+) -> None:
+    monkeypatch.setattr("analysis.pipeline.extract_document", _fake_extract)
+    first_pdf = "https://pa.epads.gov.pk/procurement/SBD/p233733/bidding-document.pdf?download=true"
+    second_pdf = "https://pa.epads.gov.pk/procurement/SBD/p233733/annexure.pdf"
+
+    def page_html(links: list[tuple[str, str]]) -> str:
+        anchors = "".join(
+            f'<a href="{url}">{label}</a>' for url, label in links
+        )
+        return (
+            "<html><head><title>EPADS</title></head><body>"
+            "<h1>Supply of Laptops</h1>"
+            "<p>Bids are invited from registered firms for the supply of "
+            "200 laptops. The bid security is 2 percent of the estimated "
+            "cost.</p>"
+            f"{anchors}</body></html>"
+        )
+
+    transport = FakeTransport(_model_payload())
+    one = FakeClient(
+        {
+            SOURCE_URL: FakeResponse(
+                text=page_html([(first_pdf, "Download Document")]),
+                url=SOURCE_URL,
+            ),
+            first_pdf: FakeResponse(
+                content=b"%PDF-1.4 one",
+                headers={"Content-Type": "application/pdf"},
+                url=first_pdf,
+            ),
+        }
+    )
+    first = analyze_opportunity(
+        storage, opportunity_id, client=one, transport=transport, use_ocr=False
+    )
+    assert first["status"] == "ready"
+    assert len(first["documents"]) == 1
+    assert first["documents"][0]["name"] == "bidding-document.pdf"
+
+    two = FakeClient(
+        {
+            SOURCE_URL: FakeResponse(
+                text=page_html(
+                    [
+                        (first_pdf, "Download Document"),
+                        (second_pdf, "Annexure"),
+                    ]
+                ),
+                url=SOURCE_URL,
+            ),
+            first_pdf: FakeResponse(
+                content=b"%PDF-1.4 one",
+                headers={"Content-Type": "application/pdf"},
+                url=first_pdf,
+            ),
+            second_pdf: FakeResponse(
+                content=b"%PDF-1.4 two",
+                headers={"Content-Type": "application/pdf"},
+                url=second_pdf,
+            ),
+        }
+    )
+    second = analyze_opportunity(
+        storage, opportunity_id, client=two, transport=transport, use_ocr=False
+    )
+    assert second["status"] == "ready"
+    assert len(second["documents"]) == 2
+    reused = {doc["name"]: doc.get("reused") for doc in second["documents"]}
+    assert reused == {"bidding-document.pdf": True, "Annexure": False}
+    chunks = storage.get_tender_document_chunks(opportunity_id)
+    assert {row["source_url"] for row in chunks} == {first_pdf, second_pdf}
+
+
+def test_pipeline_reports_embedding_progress_stage(
+    storage, opportunity_id, gemini_env, monkeypatch
+) -> None:
+    monkeypatch.setattr("analysis.pipeline.extract_document", _fake_extract)
+    stages: list[str] = []
+    from analysis import store as store_module
+
+    original = store_module.save_status
+
+    def record(storage_arg, opp_id, **kwargs):  # noqa: ANN001, ANN003
+        if kwargs.get("stage"):
+            stages.append(str(kwargs["stage"]))
+        return original(storage_arg, opp_id, **kwargs)
+
+    monkeypatch.setattr(store_module, "save_status", record)
+    _run(storage, opportunity_id, FakeTransport(_model_payload()))
+    assert "reading_documents" in stages
+    assert "embedding_documents" in stages
+    assert "analyzing" in stages

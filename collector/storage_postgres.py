@@ -20,6 +20,7 @@ apart by inspecting returned dicts.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from datetime import datetime, timedelta, timezone
@@ -877,6 +878,32 @@ class PostgresStorage:
             row = cur.fetchone()
         return _serialise(row) if row is not None else None
 
+    def claim_tender_analysis(
+        self, opportunity_id: int, *, stale_before: str
+    ) -> bool:
+        """Atomically claim one tender's analysis job (Postgres)."""
+        now = utc_now_iso()
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "UPDATE tender_analyses SET status = 'running', "
+                "stage = 'discovering', error_message = NULL, updated_at = %s "
+                "WHERE opportunity_id = %s AND "
+                "(status <> 'running' OR updated_at IS NULL OR updated_at < %s)",
+                (now, opportunity_id, stale_before),
+            )
+            claimed = cur.rowcount > 0
+            if not claimed:
+                cur.execute(
+                    "INSERT INTO tender_analyses "
+                    "(opportunity_id, status, stage, error_message, created_at, "
+                    "updated_at) VALUES (%s, 'running', 'discovering', NULL, "
+                    "%s, %s) ON CONFLICT (opportunity_id) DO NOTHING",
+                    (opportunity_id, now, now),
+                )
+                claimed = cur.rowcount > 0
+        self.conn.commit()
+        return claimed
+
     def add_tender_chat_message(
         self,
         opportunity_id: int,
@@ -885,32 +912,116 @@ class PostgresStorage:
         message: str,
         citations: str | None,
         created_at: str,
+        user_id: str | None = None,
     ) -> int:
         """Append one chat turn; returns its id (Postgres)."""
         with self.conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO tender_chat_messages (opportunity_id, role, "
-                "message, citations, created_at) VALUES (%s, %s, %s, %s, %s) "
-                "RETURNING id",
-                (opportunity_id, role, message, citations, created_at),
+                "message, citations, created_at, user_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                (opportunity_id, role, message, citations, created_at, user_id),
             )
             row = cur.fetchone()
         self.conn.commit()
         return int(row["id"]) if row is not None else 0
 
     def list_tender_chat_messages(
-        self, opportunity_id: int, *, limit: int = 20
+        self,
+        opportunity_id: int,
+        *,
+        limit: int = 20,
+        user_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Recent chat turns for one tender, oldest first (Postgres)."""
         with self.conn.cursor() as cur:
-            cur.execute(
-                "SELECT id, role, message, citations, created_at FROM "
-                "tender_chat_messages WHERE opportunity_id = %s "
-                "ORDER BY id DESC LIMIT %s",
-                (opportunity_id, limit),
-            )
+            if user_id is not None:
+                cur.execute(
+                    "SELECT id, role, message, citations, created_at FROM "
+                    "tender_chat_messages WHERE opportunity_id = %s "
+                    "AND user_id = %s ORDER BY id DESC LIMIT %s",
+                    (opportunity_id, user_id, limit),
+                )
+            else:
+                cur.execute(
+                    "SELECT id, role, message, citations, created_at FROM "
+                    "tender_chat_messages WHERE opportunity_id = %s "
+                    "ORDER BY id DESC LIMIT %s",
+                    (opportunity_id, limit),
+                )
             rows = cur.fetchall()
         return [_serialise(row) for row in reversed(rows)]
+
+    def replace_tender_document_chunks(
+        self,
+        opportunity_id: int,
+        document_id: int,
+        *,
+        document_name: str,
+        source_url: str,
+        chunks: list[dict[str, Any]],
+        embedding_model: str | None = None,
+        created_at: str | None = None,
+    ) -> None:
+        """Replace all stored RAG chunks for one document (Postgres)."""
+        now = created_at or utc_now_iso()
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM tender_document_chunks "
+                "WHERE opportunity_id = %s AND document_id = %s",
+                (opportunity_id, document_id),
+            )
+            for chunk in chunks:
+                embedding = chunk.get("embedding")
+                cur.execute(
+                    "INSERT INTO tender_document_chunks "
+                    "(opportunity_id, document_id, chunk_index, "
+                    "document_name, page, source_url, text, content_hash, "
+                    "embedding_model, embedding, created_at) VALUES "
+                    "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    (
+                        opportunity_id,
+                        document_id,
+                        int(chunk["chunk_index"]),
+                        document_name,
+                        int(chunk["page"]),
+                        source_url,
+                        str(chunk["text"]),
+                        str(chunk["content_hash"]),
+                        embedding_model,
+                        json.dumps(embedding)
+                        if embedding is not None
+                        else None,
+                        now,
+                    ),
+                )
+        self.conn.commit()
+
+    def get_tender_document_chunks(
+        self, opportunity_id: int
+    ) -> list[dict[str, Any]]:
+        """Stored RAG chunks for one tender only (Postgres)."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, opportunity_id, document_id, chunk_index, "
+                "document_name, page, source_url, text, content_hash, "
+                "embedding_model, embedding, created_at "
+                "FROM tender_document_chunks WHERE opportunity_id = %s "
+                "ORDER BY document_id, chunk_index",
+                (opportunity_id,),
+            )
+            rows = cur.fetchall()
+        chunks: list[dict[str, Any]] = []
+        for row in rows:
+            item = _serialise(row)
+            raw = item.get("embedding")
+            if isinstance(raw, str) and raw:
+                try:
+                    item["embedding"] = json.loads(raw)
+                except ValueError:
+                    item["embedding"] = None
+            chunks.append(item)
+        return chunks
 
     def record_discovered_document(
         self,

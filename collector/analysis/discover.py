@@ -200,6 +200,33 @@ def _candidates(html: str, base_url: str) -> list[DocumentCandidate]:
     return found
 
 
+def linked_documents(html: str, base_url: str) -> list[DocumentCandidate]:
+    """Document links inside an HTML viewer page (EPADS SBD download)."""
+    soup = BeautifulSoup(html or "", "lxml")
+    found: list[DocumentCandidate] = []
+    seen: set[str] = set()
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor["href"]).strip()
+        if not href or href.startswith("#"):
+            continue
+        absolute = urljoin(base_url, href)
+        if urlsplit(absolute).scheme not in ("http", "https"):
+            continue
+        if not looks_like_document(absolute) or absolute in seen:
+            continue
+        seen.add(absolute)
+        label = _clean(anchor.get_text(" ", strip=True))
+        found.append(
+            DocumentCandidate(
+                absolute,
+                label,
+                _kind(absolute),
+                "link inside the viewer page looks like a document",
+            )
+        )
+    return found
+
+
 def discover(
     opportunity: dict,
     *,

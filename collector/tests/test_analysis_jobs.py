@@ -94,3 +94,28 @@ def test_a_failed_run_is_stored_as_failed(tmp_path) -> None:
         assert "page broke" in (row["error_message"] or "")
     finally:
         check.close()
+
+
+def test_db_claim_blocks_a_second_fresh_worker(tmp_path) -> None:
+    db_path = tmp_path / "claim.db"
+    storage = Storage(db_path)
+    try:
+        storage.upsert_opportunity(
+            NormalizedOpportunity(
+                external_id="claim-1",
+                title="T",
+                source_url="https://example.gov.pk/claim-1",
+                source_name="Example",
+            ),
+            storage.get_or_create_source("Example", "example"),
+        )
+        opportunity_id = int(
+            storage.conn.execute("SELECT id FROM opportunities").fetchone()["id"]
+        )
+        past = "2000-01-01T00:00:00+00:00"
+        future = "2999-01-01T00:00:00+00:00"
+        assert storage.claim_tender_analysis(opportunity_id, stale_before=past) is True
+        assert storage.claim_tender_analysis(opportunity_id, stale_before=past) is False
+        assert storage.claim_tender_analysis(opportunity_id, stale_before=future) is True
+    finally:
+        storage.close()

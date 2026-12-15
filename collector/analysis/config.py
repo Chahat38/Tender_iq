@@ -40,15 +40,19 @@ class AnalysisSettings:
     #: Request timeout for page and document fetches, in seconds.
     fetch_timeout: float = 30.0
     #: Highest number of documents fetched for one tender.
-    max_documents: int = 12
+    max_documents: int = 20
     #: Pages read from one document.
-    max_pages: int = 120
+    max_pages: int = 1000
     #: Characters of source page text kept (the page itself, not files).
     max_page_chars: int = 60_000
     #: Characters of one document's text sent to the model.
     max_document_chars: int = 120_000
+    #: Characters of extracted source text sent to the analysis model.
+    max_prompt_chars: int = 1_000_000
     #: Optional Playwright fallback (never in the scheduled crawl).
     playwright_fallback: bool = False
+    #: A running job older than this is treated as stale and may be claimed.
+    lock_seconds: int = 900
     #: Hosts always allowed besides the tender's own source family.
     extra_allowed_hosts: tuple[str, ...] = ()
 
@@ -64,11 +68,15 @@ class AnalysisSettings:
             fetch_timeout=float(
                 os.environ.get("TENDERSCOUT_ANALYSIS_TIMEOUT", "30") or 30
             ),
-            max_documents=_env_int("TENDERSCOUT_ANALYSIS_MAX_DOCS", 12),
-            max_pages=_env_int("TENDERSCOUT_ANALYSIS_MAX_PAGES", 120),
+            max_documents=_env_int("TENDERSCOUT_ANALYSIS_MAX_DOCS", 20),
+            max_pages=_env_int("TENDERSCOUT_ANALYSIS_MAX_PAGES", 1000),
+            max_prompt_chars=_env_int(
+                "TENDERSCOUT_ANALYSIS_MAX_PROMPT_CHARS", 1_000_000
+            ),
             playwright_fallback=_env_bool(
                 "TENDERSCOUT_ANALYSIS_PLAYWRIGHT", False
             ),
+            lock_seconds=_env_int("TENDERSCOUT_ANALYSIS_LOCK_SECONDS", 900),
             extra_allowed_hosts=tuple(
                 host.strip().lower() for host in extra.split(",") if host.strip()
             ),

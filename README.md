@@ -286,6 +286,17 @@ The on-demand document read is off by default. Set
 enables the model pass; without a key the label-value fallback runs.
 `TENDERSCOUT_ANALYSIS_ALLOW_UNAUTHENTICATED=1` is for a local test only.
 
+The same feature flag enables the on-demand RAG path for every source,
+including EPADS. Each document is chunked and stored per tender in
+`tender_document_chunks` (migration 007). Unchanged documents keep
+their existing chunks and embeddings; only new or changed documents
+are extracted and embedded. Chat retrieval is limited to the selected
+`opportunity_id`. `TENDERSCOUT_EMBEDDING_MODEL` overrides the embedding
+model (default `gemini-embedding-001`); without a key, chunks are still
+stored and retrieval uses BM25 only. Apply migration 007 to Postgres
+before enabling the feature there; production migrations are not
+automatic.
+
 ## Testing & CI
 
 ```bash

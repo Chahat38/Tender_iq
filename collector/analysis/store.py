@@ -90,6 +90,23 @@ def stored_sources(storage: Any, opportunity_id: int) -> dict[str, Any]:
     return sources if isinstance(sources, dict) else {}
 
 
+def document_source_urls(
+    storage: Any, opportunity_id: int
+) -> dict[str, str]:
+    """Map each stored document name to its original source URL."""
+    urls: dict[str, str] = {}
+    for document in storage.get_documents(opportunity_id):
+        name = str(document.get("filename") or document.get("url") or "")
+        url = str(document.get("url") or "")
+        if not name or not url:
+            continue
+        urls[name] = url
+        label = document.get("discovered_label")
+        if label:
+            urls.setdefault(str(label), url)
+    return urls
+
+
 def page_texts_from_documents(
     storage: Any, opportunity_id: int
 ) -> list[tuple[str, int, str]]:

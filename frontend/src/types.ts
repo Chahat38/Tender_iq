@@ -198,6 +198,7 @@ export interface TenderAnalysisField {
   evidence_quote: string | null;
   document: string | null;
   page: number | null;
+  source_url?: string | null;
   verified: boolean;
   status: "verified" | "unverified" | "not_found";
 }
@@ -214,6 +215,9 @@ export interface TenderAnalysisDocument {
   byte_size: number | null;
   extraction_status?: string | null;
   extraction_reason?: string | null;
+  reused?: boolean | null;
+  chunks?: number | null;
+  embedded?: boolean | null;
 }
 
 /** GET /opportunities/{id}/analysis/run response. */
@@ -237,6 +241,7 @@ export interface TenderAnalysisRun {
 export interface TenderChatCitation {
   document: string;
   page: number;
+  source_url?: string | null;
   quote: string;
   verified: boolean;
 }
@@ -244,7 +249,12 @@ export interface TenderChatCitation {
 export interface TenderChatResponse {
   answer: string;
   citations: TenderChatCitation[];
-  retrieved: { document: string; page: number; text: string }[];
+  retrieved: {
+    document: string;
+    page: number;
+    source_url?: string | null;
+    text: string;
+  }[];
 }
 
 /** POST /ai/dedup response. */

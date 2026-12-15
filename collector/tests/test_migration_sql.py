@@ -269,6 +269,37 @@ class TestRowLevelSecurity:
         assert "for anon" not in sql
 
 
+class TestRagChunksMigration:
+    def test_007_defines_tender_chunk_table(self) -> None:
+        path = MIGRATION_PATH.parent / "007_tender_rag_chunks.sql"
+        assert path.exists(), "missing migration 007"
+        text = path.read_text(encoding="utf-8").lower()
+        assert "create table if not exists tender_document_chunks" in text
+        for column in (
+            "opportunity_id",
+            "document_id",
+            "chunk_index",
+            "document_name",
+            "page",
+            "source_url",
+            "text",
+            "content_hash",
+            "embedding_model",
+            "embedding",
+        ):
+            assert column in text, f"chunk column missing: {column}"
+        assert "enable row level security" in text
+        assert "unique (document_id, chunk_index)" in text
+
+    def test_008_adds_chat_user_id(self) -> None:
+        path = MIGRATION_PATH.parent / "008_tender_chat_user.sql"
+        assert path.exists(), "missing migration 008"
+        text = path.read_text(encoding="utf-8").lower()
+        assert "alter table tender_chat_messages" in text
+        assert "add column if not exists user_id text" in text
+        assert "idx_tender_chat_user" in text
+
+
 class TestPostgresGrammar:
     def test_migration_parses_with_real_postgres_grammar(self) -> None:
         """The migration (and every generated policy) must be valid SQL.

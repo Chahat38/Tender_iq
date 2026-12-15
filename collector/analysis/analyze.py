@@ -36,16 +36,21 @@ FIELD_LABELS: dict[str, tuple[str, ...]] = {
         "attachment",
     ),
     "technical_requirements": ("technical requirement", "scope of work", "terms of reference"),
+    "specifications": ("specification", "technical specification", "salient features", "bill of quantities", "boq"),
     "financial_requirements": ("financial requirement", "bid price", "financial proposal"),
     "bid_security": ("bid security", "earnest money", "security deposit"),
     "estimated_budget": ("estimated cost", "estimated budget", "budget", "tender value"),
     "submission_deadline": ("closing date", "submission deadline", "deadline", "due date"),
     "opening_date": ("opening date", "bid opening"),
+    "delivery_schedule": ("delivery schedule", "delivery period", "completion period", "delivery time", "time of delivery"),
+    "payment_terms": ("payment terms", "payment schedule", "terms of payment"),
+    "evaluation_criteria": ("evaluation criteria", "evaluation method", "basis of evaluation", "technical evaluation"),
     "procurement_method": ("procurement method", "method of procurement", "procedure"),
     "scope": ("scope", "description", "work description"),
     "conditions": ("conditions", "terms and conditions"),
     "experience": ("experience", "similar work", "past performance"),
     "registrations": ("registration", "certification", "pec", "ntn", "tax"),
+    "contact": ("contact", "submission address", "tender inquiry", "telephone", "email"),
 }
 
 FIELDS: tuple[str, ...] = ("summary", *FIELD_LABELS)
@@ -145,6 +150,7 @@ def build_result(
     provider: str,
     model: str,
     notes: list[str] | None = None,
+    source_urls: dict[str, str] | None = None,
 ) -> AnalysisResult:
     """Turn a model answer into stored fields, verifying every quote."""
     fields: dict[str, dict[str, Any]] = {}
@@ -156,6 +162,7 @@ def build_result(
                 "evidence_quote": None,
                 "document": None,
                 "page": None,
+                "source_url": None,
                 "verified": False,
                 "status": "not_found",
             }
@@ -165,6 +172,7 @@ def build_result(
         )
         fields[name] = {
             **field,
+            "source_url": (source_urls or {}).get(field["document"] or ""),
             "verified": verified,
             "status": "verified" if verified else "unverified",
         }
@@ -182,9 +190,11 @@ def deterministic_fields(
     sources: list[SourcePage],
     *,
     notes: list[str] | None = None,
+    source_urls: dict[str, str] | None = None,
 ) -> AnalysisResult:
     """Fill fields from label/value pairs the page states, quoted exactly."""
     fields: dict[str, dict[str, Any]] = {}
+    page_url = (source_urls or {}).get("Tender page")
     lowered = [(label.lower(), label, value) for label, value in page_fields]
     for name, labels in FIELD_LABELS.items():
         match: tuple[str, str] | None = None
@@ -201,6 +211,7 @@ def deterministic_fields(
                 "evidence_quote": None,
                 "document": None,
                 "page": None,
+                "source_url": None,
                 "verified": False,
                 "status": "not_found",
             }
@@ -212,6 +223,7 @@ def deterministic_fields(
             "evidence_quote": quote,
             "document": "Tender page",
             "page": 1,
+            "source_url": page_url,
             "verified": verified,
             "status": "verified" if verified else "unverified",
         }
@@ -220,6 +232,7 @@ def deterministic_fields(
         "evidence_quote": None,
         "document": None,
         "page": None,
+        "source_url": None,
         "verified": False,
         "status": "not_found",
     }
@@ -232,7 +245,7 @@ def deterministic_fields(
     )
 
 
-def render_sources(sources: list[SourcePage], *, cap: int = 100_000) -> str:
+def render_sources(sources: list[SourcePage], *, cap: int = 1_000_000) -> str:
     """The user message: pages inside explicit delimiters."""
     parts: list[str] = []
     total = 0
@@ -254,6 +267,8 @@ def analyze_sources(
     *,
     transport: Any = None,
     force_deterministic: bool = False,
+    source_urls: dict[str, str] | None = None,
+    max_prompt_chars: int = 1_000_000,
 ) -> tuple[AnalysisResult, LLMAnswer | None]:
     """Ask the provider for the fields, or read the page's labels.
 
@@ -267,19 +282,28 @@ def analyze_sources(
             if force_deterministic
             else "no analysis provider configured; fields read from page labels only"
         )
-        return deterministic_fields(page_fields, sources, notes=[reason]), None
+        return deterministic_fields(
+            page_fields, sources, notes=[reason], source_urls=source_urls
+        ), None
 
-    user_text = render_sources(sources)
+    user_text = render_sources(sources, cap=max_prompt_chars)
     user_text += (
         "\n\nFields to return: " + json.dumps(list(FIELDS))
     )
     try:
-        answer = ask_json(ANALYSIS_SYSTEM, user_text, settings=settings, transport=transport)
+        answer = ask_json(
+            ANALYSIS_SYSTEM,
+            user_text,
+            settings=settings,
+            transport=transport,
+            max_chars=max_prompt_chars + 10_000,
+        )
     except ProviderError as exc:
         result = deterministic_fields(
             page_fields,
             sources,
             notes=[f"model call failed ({exc}); fields read from page labels only"],
+            source_urls=source_urls,
         )
         return result, None
     return (
@@ -289,6 +313,7 @@ def analyze_sources(
             provider=answer.provider,
             model=answer.model,
             notes=["model answer verified against the cited pages"],
+            source_urls=source_urls,
         ),
         answer,
     )

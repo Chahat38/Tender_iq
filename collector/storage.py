@@ -10,9 +10,12 @@ Separation rules enforced here:
 
 from __future__ import annotations
 
+import functools
+import json
 import logging
 import os
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -42,6 +45,22 @@ if TYPE_CHECKING:
     from storage_postgres import PostgresStorage
 
 logger = logging.getLogger(__name__)
+
+#: One process-wide write lock for SQLite analysis writes. Each worker has
+#: its own connection, so a lock serializes their short write transactions
+#: and lets SQLite's busy timeout handle any external process.
+_DB_WRITE_LOCK = threading.RLock()
+
+
+def _serialized_write(method: Any) -> Any:
+    """Serialize one Storage write method across threads in this process."""
+
+    @functools.wraps(method)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with _DB_WRITE_LOCK:
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 #: How many queued rows the document queue reads per requested slot so
 #: the per-source interleave can fill the batch from every portal.
@@ -144,11 +163,31 @@ CREATE TABLE IF NOT EXISTS tender_chat_messages (
     role TEXT NOT NULL,
     message TEXT NOT NULL,
     citations TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    user_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_tender_chat_opportunity
     ON tender_chat_messages (opportunity_id, id);
+
+CREATE TABLE IF NOT EXISTS tender_document_chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    opportunity_id INTEGER NOT NULL REFERENCES opportunities(id) ON DELETE CASCADE,
+    document_id INTEGER NOT NULL REFERENCES opportunity_documents(id) ON DELETE CASCADE,
+    chunk_index INTEGER NOT NULL,
+    document_name TEXT NOT NULL,
+    page INTEGER NOT NULL,
+    source_url TEXT NOT NULL,
+    text TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    embedding_model TEXT,
+    embedding TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (document_id, chunk_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tender_chunks_opportunity
+    ON tender_document_chunks (opportunity_id, id);
 
 CREATE TABLE IF NOT EXISTS opportunity_requirements (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -465,6 +504,9 @@ _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
         "user_id": "TEXT",
         "opportunity_id": "INTEGER",
     },
+    "tender_chat_messages": {
+        "user_id": "TEXT",
+    },
 }
 
 
@@ -509,10 +551,13 @@ class Storage:
         if str(self.db_path.parent) not in ("", ".") and not self.db_path.parent.exists():
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(
-            str(self.db_path), check_same_thread=check_same_thread
+            str(self.db_path),
+            check_same_thread=check_same_thread,
+            timeout=30.0,
         )
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.execute("PRAGMA busy_timeout = 30000")
         self._create_schema()
 
     def _create_schema(self) -> None:
@@ -540,6 +585,11 @@ class Storage:
                     self.conn.execute(
                         f"ALTER TABLE {table} ADD COLUMN {name} {declaration}"
                     )
+        # Created here, after user_id is added to older databases.
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tender_chat_user "
+            "ON tender_chat_messages (opportunity_id, user_id, id)"
+        )
 
     def close(self) -> None:
         """Close the database connection."""
@@ -1108,6 +1158,7 @@ class Storage:
     # on-demand tender analysis (Phase A)
     # ------------------------------------------------------------------
 
+    @_serialized_write
     def upsert_tender_analysis(
         self,
         opportunity_id: int,
@@ -1157,6 +1208,37 @@ class Storage:
         ).fetchone()
         return dict(row) if row is not None else None
 
+    @_serialized_write
+    def claim_tender_analysis(
+        self, opportunity_id: int, *, stale_before: str
+    ) -> bool:
+        """Atomically claim one tender's analysis job.
+
+        Returns False only when another worker has a fresh running claim.
+        A finished or failed row is claimable again; a stale running row
+        (updated before ``stale_before``) is also claimable.
+        """
+        now = utc_now_iso()
+        cur = self.conn.execute(
+            "UPDATE tender_analyses SET status = 'running', "
+            "stage = 'discovering', error_message = NULL, updated_at = ? "
+            "WHERE opportunity_id = ? AND "
+            "(status <> 'running' OR updated_at IS NULL OR updated_at < ?)",
+            (now, opportunity_id, stale_before),
+        )
+        if cur.rowcount:
+            self.conn.commit()
+            return True
+        cur = self.conn.execute(
+            "INSERT OR IGNORE INTO tender_analyses "
+            "(opportunity_id, status, stage, error_message, created_at, "
+            "updated_at) VALUES (?, 'running', 'discovering', NULL, ?, ?)",
+            (opportunity_id, now, now),
+        )
+        self.conn.commit()
+        return bool(cur.rowcount)
+
+    @_serialized_write
     def add_tender_chat_message(
         self,
         opportunity_id: int,
@@ -1165,28 +1247,112 @@ class Storage:
         message: str,
         citations: str | None,
         created_at: str,
+        user_id: str | None = None,
     ) -> int:
         """Append one chat turn; returns its id."""
         cursor = self.conn.execute(
             "INSERT INTO tender_chat_messages (opportunity_id, role, message, "
-            "citations, created_at) VALUES (?, ?, ?, ?, ?)",
-            (opportunity_id, role, message, citations, created_at),
+            "citations, created_at, user_id) VALUES (?, ?, ?, ?, ?, ?)",
+            (opportunity_id, role, message, citations, created_at, user_id),
         )
         self.conn.commit()
         return int(cursor.lastrowid)
 
     def list_tender_chat_messages(
-        self, opportunity_id: int, *, limit: int = 20
+        self,
+        opportunity_id: int,
+        *,
+        limit: int = 20,
+        user_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Recent chat turns for one tender, oldest first."""
-        rows = self.conn.execute(
-            "SELECT id, role, message, citations, created_at FROM "
-            "tender_chat_messages WHERE opportunity_id = ? "
-            "ORDER BY id DESC LIMIT ?",
-            (opportunity_id, limit),
-        ).fetchall()
+        """Recent chat turns for one tender, oldest first.
+
+        When ``user_id`` is given, only that user's turns are returned so
+        separate chat histories stay isolated.
+        """
+        if user_id is not None:
+            rows = self.conn.execute(
+                "SELECT id, role, message, citations, created_at FROM "
+                "tender_chat_messages WHERE opportunity_id = ? AND user_id = ? "
+                "ORDER BY id DESC LIMIT ?",
+                (opportunity_id, user_id, limit),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT id, role, message, citations, created_at FROM "
+                "tender_chat_messages WHERE opportunity_id = ? "
+                "ORDER BY id DESC LIMIT ?",
+                (opportunity_id, limit),
+            ).fetchall()
         return [dict(row) for row in reversed(rows)]
 
+    @_serialized_write
+    def replace_tender_document_chunks(
+        self,
+        opportunity_id: int,
+        document_id: int,
+        *,
+        document_name: str,
+        source_url: str,
+        chunks: list[dict[str, Any]],
+        embedding_model: str | None = None,
+        created_at: str | None = None,
+    ) -> None:
+        """Replace all stored RAG chunks for one document."""
+        now = created_at or utc_now_iso()
+        self.conn.execute(
+            "DELETE FROM tender_document_chunks "
+            "WHERE opportunity_id = ? AND document_id = ?",
+            (opportunity_id, document_id),
+        )
+        for chunk in chunks:
+            embedding = chunk.get("embedding")
+            self.conn.execute(
+                "INSERT INTO tender_document_chunks "
+                "(opportunity_id, document_id, chunk_index, document_name, "
+                "page, source_url, text, content_hash, embedding_model, "
+                "embedding, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    opportunity_id,
+                    document_id,
+                    int(chunk["chunk_index"]),
+                    document_name,
+                    int(chunk["page"]),
+                    source_url,
+                    str(chunk["text"]),
+                    str(chunk["content_hash"]),
+                    embedding_model,
+                    json.dumps(embedding) if embedding is not None else None,
+                    now,
+                ),
+            )
+        self.conn.commit()
+
+    def get_tender_document_chunks(
+        self, opportunity_id: int
+    ) -> list[dict[str, Any]]:
+        """Stored RAG chunks for one tender only, in document order."""
+        rows = self.conn.execute(
+            "SELECT id, opportunity_id, document_id, chunk_index, "
+            "document_name, page, source_url, text, content_hash, "
+            "embedding_model, embedding, created_at "
+            "FROM tender_document_chunks WHERE opportunity_id = ? "
+            "ORDER BY document_id, chunk_index",
+            (opportunity_id,),
+        ).fetchall()
+        chunks: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            raw = item.get("embedding")
+            if isinstance(raw, str) and raw:
+                try:
+                    item["embedding"] = json.loads(raw)
+                except ValueError:
+                    item["embedding"] = None
+            chunks.append(item)
+        return chunks
+
+    @_serialized_write
     def record_discovered_document(
         self,
         opportunity_id: int,
@@ -1424,6 +1590,7 @@ class Storage:
         ).fetchone()
         return dict(row) if row is not None else None
 
+    @_serialized_write
     def insert_analysis_run(
         self,
         task: str,

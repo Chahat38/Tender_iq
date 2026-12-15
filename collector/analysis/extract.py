@@ -66,6 +66,46 @@ def _pdfplumber_pages(data: bytes, *, max_pages: int) -> list[PageText]:
     return pages
 
 
+def _pdfplumber_text_pages(
+    data: bytes,
+    *,
+    max_pages: int,
+    ocr: object | None,
+) -> list[PageText] | None:
+    """Fast per-page text via pdfplumber (pdfminer), or None if unavailable.
+
+    The same dependency already reads table rows. Falling back to pypdf
+    keeps the stage working when pdfplumber is missing or the PDF fails
+    to open in pdfminer.
+    """
+    try:
+        import pdfplumber
+    except ImportError:  # optional dependency
+        return None
+    pages: list[PageText] = []
+    try:
+        with pdfplumber.open(io.BytesIO(data)) as pdf:
+            for number, page in enumerate(pdf.pages[:max_pages], start=1):
+                try:
+                    text = (page.extract_text() or "").strip()
+                except Exception:  # noqa: BLE001 - one unreadable page only
+                    text = ""
+                if len(text) >= MIN_TEXT_CHARS or ocr is None:
+                    pages.append(PageText(number, text, "text"))
+                    continue
+                try:
+                    ocr_text, confidence = ocr(data, number)
+                except Exception:  # noqa: BLE001 - OCR failure is reported
+                    logger.warning("OCR failed on page %d", number, exc_info=True)
+                    pages.append(PageText(number, text, "text"))
+                    continue
+                pages.append(PageText(number, ocr_text.strip(), "ocr", confidence))
+    except Exception:  # noqa: BLE001 - pdfminer cannot open it; try pypdf
+        logger.info("pdfplumber text pass failed; falling back to pypdf")
+        return None
+    return pages
+
+
 def _merge_tables(pages: list[PageText], tables: list[PageText]) -> list[PageText]:
     """Append table text to the same page number (no duplicates)."""
     if not tables:
@@ -127,10 +167,14 @@ def extract_document(
 
     if mime_type == "application/pdf":
         reader_ocr = (ocr if ocr is not None else ocr_pdf_page) if use_ocr else None
-        try:
-            pages = extract_pdf_pages(data, ocr=reader_ocr)
-        except ValueError as exc:
-            return ExtractedDocument(status="failed", reason=str(exc))
+        pages = _pdfplumber_text_pages(
+            data, max_pages=settings.max_pages, ocr=reader_ocr
+        )
+        if pages is None:
+            try:
+                pages = extract_pdf_pages(data, ocr=reader_ocr)
+            except ValueError as exc:
+                return ExtractedDocument(status="failed", reason=str(exc))
         pages = pages[: settings.max_pages]
         pages = _merge_tables(pages, _pdfplumber_pages(data, max_pages=settings.max_pages))
         method = "ocr" if any(page.method == "ocr" for page in pages) else "text"

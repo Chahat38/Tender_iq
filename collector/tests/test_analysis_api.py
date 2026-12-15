@@ -137,17 +137,32 @@ def test_a_stored_result_is_returned_with_fields_and_documents(app) -> None:
 
 def test_chat_passes_the_question_to_the_stored_pages(app, monkeypatch) -> None:
     client, _storage, opportunity_id = app
-    seen: list[tuple[int, str]] = []
+    seen: list[tuple[int, str, str | None]] = []
 
-    def fake_chat(storage, opportunity_id, question):  # noqa: ANN001
-        seen.append((opportunity_id, question))
+    def fake_chat(storage, opportunity_id, question, user_id=None):  # noqa: ANN001
+        seen.append((opportunity_id, question, user_id))
         return {"answer": "Two percent.", "citations": [], "retrieved": []}
 
     monkeypatch.setattr("api.tender_chat_service", fake_chat)
     response = client.post(
         f"/opportunities/{opportunity_id}/chat",
-        json={"question": "What is the bid security?"},
+        json={"question": "What is the bid security?", "user_id": "device-a"},
     )
     assert response.status_code == 200
     assert response.json()["answer"] == "Two percent."
-    assert seen == [(opportunity_id, "What is the bid security?")]
+    assert seen == [(opportunity_id, "What is the bid security?", "device-a")]
+
+
+def test_a_fresh_running_claim_from_another_worker_is_not_overwritten(app) -> None:
+    client, storage, opportunity_id = app
+    storage.upsert_tender_analysis(
+        opportunity_id, status="running", stage="discovering"
+    )
+    response = client.post(
+        f"/opportunities/{opportunity_id}/analysis", json={}
+    )
+    assert response.status_code == 202
+    assert response.json()["started"] is False
+    assert response.json()["status"] == "running"
+    assert client.app.state.analysis_jobs.started == []
+    assert storage.get_tender_analysis(opportunity_id)["status"] == "running"

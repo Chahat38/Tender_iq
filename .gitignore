@@ -36,3 +36,7 @@ node_modules/
 .vercel/
 .vercel
 .env*
+
+# EPADS sweep artifacts
+var/epads-test-*
+var/epads-full-*

@@ -27,9 +27,14 @@ logger = logging.getLogger(__name__)
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
+DEFAULT_OPENAI_EMBEDDING_MODEL = "text-embedding-3-small"
 
 #: Text the model sees per request; keeps prompts bounded and cheap.
-MAX_PROMPT_CHARS = 120_000
+#: Large tenders can have long PDFs and multiple attachments, so the
+#: default covers very large tender packs; override per request with
+#: max_chars or TENDERSCOUT_ANALYSIS_MAX_PROMPT_CHARS for smaller models.
+MAX_PROMPT_CHARS = 1_000_000
 
 
 class ProviderError(RuntimeError):
@@ -79,6 +84,32 @@ def settings_from_env() -> ProviderSettings | None:
     return None
 
 
+def embedding_settings_from_env() -> ProviderSettings | None:
+    """Embedding provider settings from the same key variables as chat."""
+    gemini_key = os.environ.get("GEMINI_API_KEY")
+    if gemini_key:
+        return ProviderSettings(
+            "gemini",
+            os.environ.get(
+                "TENDERSCOUT_EMBEDDING_MODEL", DEFAULT_GEMINI_EMBEDDING_MODEL
+            ),
+            gemini_key,
+        )
+    openai_key = os.environ.get("OPENAI_API_KEY")
+    if openai_key:
+        return ProviderSettings(
+            "openai",
+            os.environ.get(
+                "TENDERSCOUT_EMBEDDING_MODEL", DEFAULT_OPENAI_EMBEDDING_MODEL
+            ),
+            openai_key,
+            os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip(
+                "/"
+            ),
+        )
+    return None
+
+
 def _clamp(text: str, limit: int = MAX_PROMPT_CHARS) -> str:
     return text if len(text) <= limit else text[:limit]
 
@@ -109,6 +140,7 @@ def ask_json(
     settings: ProviderSettings | None = None,
     transport: Any = None,
     timeout: float = 120.0,
+    max_chars: int = MAX_PROMPT_CHARS,
 ) -> LLMAnswer:
     """One JSON-only turn with the configured provider.
 
@@ -131,7 +163,7 @@ def ask_json(
                 json={
                     "systemInstruction": {"parts": [{"text": system_prompt}]},
                     "contents": [
-                        {"role": "user", "parts": [{"text": _clamp(user_text)}]}
+                        {"role": "user", "parts": [{"text": _clamp(user_text, max_chars)}]}
                     ],
                     "generationConfig": {
                         "temperature": 0,
@@ -149,7 +181,7 @@ def ask_json(
                     "response_format": {"type": "json_object"},
                     "messages": [
                         {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": _clamp(user_text)},
+                        {"role": "user", "content": _clamp(user_text, max_chars)},
                     ],
                 },
                 headers={"Authorization": f"Bearer {settings.api_key}"},

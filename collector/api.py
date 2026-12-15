@@ -69,7 +69,7 @@ import threading
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, Mapping, Union
 
@@ -343,6 +343,11 @@ class TenderChatRequest(BaseModel):
     """One question about a selected tender."""
 
     question: str = Field(..., min_length=2, max_length=2000)
+    user_id: str | None = Field(
+        None,
+        max_length=128,
+        description="Optional device/user id for separate chat history.",
+    )
 
 
 class AnalysisOut(BaseModel):
@@ -694,7 +699,15 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             check_same_thread=False,
         )
 
-    app.state.analysis_jobs = AnalysisJobs(_job_storage)
+    try:
+        _analysis_workers = max(
+            1, int(os.environ.get("TENDERSCOUT_ANALYSIS_WORKERS", "1") or 1)
+        )
+    except ValueError:
+        _analysis_workers = 1
+    app.state.analysis_jobs = AnalysisJobs(
+        _job_storage, max_workers=_analysis_workers
+    )
 
     def _require_analysis(request: Request) -> None:
         """Feature flag and optional shared token for the new endpoints.
@@ -1668,6 +1681,27 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 )
             already_running = app.state.analysis_jobs.is_running(opportunity_id)
             if not already_running:
+                # Another API worker/process may hold a fresh running
+                # claim in the database. Do not overwrite it with
+                # "pending" or start a duplicate job.
+                row = storage.get_tender_analysis(opportunity_id) or {}
+                stale_before = (
+                    datetime.now(timezone.utc)
+                    - timedelta(seconds=AnalysisSettings.from_env().lock_seconds)
+                ).isoformat()
+                foreign_running = (
+                    row.get("status") == "running"
+                    and str(row.get("updated_at") or "") > stale_before
+                )
+                if foreign_running:
+                    return JSONResponse(
+                        status_code=202,
+                        content={
+                            "opportunity_id": opportunity_id,
+                            "status": "running",
+                            "started": False,
+                        },
+                    )
                 storage.upsert_tender_analysis(
                     opportunity_id, status="pending", stage="queued"
                 )
@@ -1766,7 +1800,18 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                     status_code=404,
                     detail=f"opportunity {opportunity_id} not found",
                 )
-        return tender_chat_service(storage, opportunity_id, body.question)
+        # Chat writes its two messages. Give it its own connection so it
+        # never shares the API's read connection with another request.
+        chat_storage = _job_storage()
+        try:
+            return tender_chat_service(
+                chat_storage,
+                opportunity_id,
+                body.question,
+                user_id=body.user_id,
+            )
+        finally:
+            chat_storage.close()
 
     @app.get(
         "/opportunities/{opportunity_id}/duplicates",
