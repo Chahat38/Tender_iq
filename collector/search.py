@@ -57,6 +57,13 @@ _BM25_WEIGHTS = (10.0, 1.0, 2.0, 1.0, 10.0)
 #: Maximum number of tokens taken from one user query.
 _QUERY_MAX_TOKENS = 12
 
+#: Tokens this short (e.g. "IT", "HR", "AC") must match a whole word in
+#: the title or category. Prefix matching would turn "IT" into every
+#: "items" tender, and searching the description would match the English
+#: pronoun "it".
+_SHORT_TOKEN_MAX_LEN = 2
+_SHORT_TOKEN_COLUMNS = "{title category}"
+
 #: Hard cap on results per search() call.
 _RESULT_LIMIT_MAX = 200
 
@@ -64,7 +71,95 @@ _RESULT_LIMIT_MAX = 200
 #: text; everything else (punctuation, FTS5 syntax characters, quotes)
 #: is dropped before the query is built, so user input can never alter
 #: the query structure.
+#: Explicit, documented synonym list. Search is strict AND across every
+#: keyword concept: a concept matches when the tender contains the word
+#: itself (prefix stem) OR one of the listed synonyms. There is no
+#: unrelated fallback and no OR across different query words.
+SYNONYMS: dict[str, tuple[str, ...]] = {
+    "laptop": ("computer", "notebook"),
+    "computer": ("laptop", "pc"),
+    "vehicle": ("car", "truck", "bus"),
+    "medicine": ("drug", "pharmaceutical"),
+    "school": ("college", "education"),
+    "road": ("highway", "street"),
+    "building": ("construction", "civil"),
+    "uniform": ("clothing", "dress"),
+    "food": ("catering", "ration"),
+    "internet": ("broadband", "connectivity"),
+}
+
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
+_REGEX_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def _compiled(pattern: str) -> re.Pattern[str]:
+    compiled = _REGEX_CACHE.get(pattern)
+    if compiled is None:
+        compiled = re.compile(pattern, re.I)
+        if len(_REGEX_CACHE) > 512:
+            _REGEX_CACHE.clear()
+        _REGEX_CACHE[pattern] = compiled
+    return compiled
+
+
+def regexp_match(pattern: str, value: str | None) -> int:
+    """SQLite ``REGEXP`` function used by strict search predicates."""
+    try:
+        return 1 if _compiled(pattern).search(value or "") else 0
+    except re.error:
+        return 0
+
+
+def combined_text_sql(alias: str = "o") -> str:
+    """SQL text searched by keyword queries: title, organization,
+    description and every attached document's extracted text."""
+    return (
+        f"lower(coalesce({alias}.title, '') || ' ' || "
+        f"coalesce({alias}.reference_number, '') || ' ' || "
+        f"coalesce({alias}.organization, '') || ' ' || "
+        f"coalesce({alias}.description, '') || ' ' || "
+        f"coalesce((SELECT group_concat(d.extracted_text, ' ') "
+        f"FROM opportunity_documents d WHERE d.opportunity_id = {alias}.id), ''))"
+    )
+
+
+def search_concepts(user_query: str) -> list[list[str]]:
+    """Query words (capped) with their explicit synonyms."""
+    tokens = _TOKEN_RE.findall((user_query or "").lower())[:_QUERY_MAX_TOKENS]
+    concepts: list[list[str]] = []
+    for token in tokens:
+        alternatives = [token]
+        for synonym in SYNONYMS.get(token, ()):
+            if synonym not in alternatives:
+                alternatives.append(synonym)
+        concepts.append(alternatives)
+    return concepts
+
+
+def strict_search_condition(
+    user_query: str, alias: str = "o"
+) -> tuple[str, list[str]]:
+    """SQL AND condition: every keyword concept must appear.
+
+    Each concept must appear as a word prefix (stems) in title,
+    organization, description or extracted document text. Two-letter
+    tokens require a whole word (so "IT" does not match "items").
+    """
+    concepts = search_concepts(user_query)
+    if not concepts:
+        return "0 = 1", []
+    text_sql = combined_text_sql(alias)
+    clauses: list[str] = []
+    params: list[str] = []
+    for alternatives in concepts:
+        escaped = "|".join(re.escape(alt) for alt in alternatives)
+        if all(len(alt) <= _SHORT_TOKEN_MAX_LEN for alt in alternatives):
+            pattern = rf"(?<![a-z0-9])(?:{escaped})(?![a-z0-9])"
+        else:
+            pattern = rf"(?<![a-z0-9])(?:{escaped})"
+        clauses.append(f"{text_sql} REGEXP ?")
+        params.append(pattern)
+    return " AND ".join(clauses), params
 
 _FTS_SCHEMA = """
 CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
@@ -236,12 +331,12 @@ def _fts_query_from(user_query: str) -> str | None:
     if not tokens:
         return None
     parts = []
-    for position, token in enumerate(tokens):
-        if position == len(tokens) - 1:
-            # FTS5 prefix query: the * must directly follow the phrase.
-            parts.append(f'"{token}"*')
+    for token in tokens:
+        if len(token) <= _SHORT_TOKEN_MAX_LEN:
+            parts.append(f'{_SHORT_TOKEN_COLUMNS}:"{token}"')
         else:
-            parts.append(f'"{token}"')
+            # Every word is a prefix stem (AND across all words).
+            parts.append(f'"{token}"*')
     return " ".join(parts)
 
 
@@ -346,34 +441,52 @@ class SearchIndex:
         ).fetchone()
         return int(row["n"])
 
+    def _where(
+        self,
+        user_query: str,
+        *,
+        primary_only: bool = True,
+        exclude_expired: datetime | None = None,
+        filter_clause: str | None = None,
+        filter_params: Sequence[object] = (),
+    ) -> tuple[str, list[object]]:
+        """Shared strict WHERE clause for count and search."""
+        strict_sql, strict_params = strict_search_condition(user_query, "o")
+        where = ["o.id IN (SELECT id FROM opportunities)"] if strict_sql == "0 = 1" else [strict_sql]
+        if strict_sql == "0 = 1":
+            where = ["0 = 1"]
+        params: list[object] = list(strict_params)
+        if primary_only:
+            where.append("o.is_primary = 1")
+        if exclude_expired is not None:
+            where.append(_expired_filter_sql("o.deadline"))
+            params.append(exclude_expired.isoformat() if hasattr(exclude_expired, "isoformat") else exclude_expired)
+        if filter_clause:
+            inner = filter_clause.strip()
+            if inner.upper().startswith("WHERE "):
+                inner = inner[len("WHERE ") :]
+            where.append(f"o.id IN (SELECT id FROM opportunities WHERE {inner})")
+            params.extend(filter_params)
+        return " WHERE " + " AND ".join(where), params
+
     def count(
         self, user_query: str, *, primary_only: bool = True,
         exclude_expired: datetime | None = None,
         filter_clause: str | None = None,
         filter_params: Sequence[object] = (),
     ) -> int:
-        """Return how many stored opportunities match ``user_query``.
-
-        Same strict query translation as :meth:`search` (tokens are
-        quoted and ANDed, the last token matches as a prefix) but no
-        ranking or snippet work. Queries without word tokens match
-        nothing and return 0. The API uses this for ``total`` counts.
-        ``primary_only`` (default) counts non-duplicate rows only.
-        ``exclude_expired`` drops rows whose deadline already passed.
-        ``filter_clause``/``filter_params`` narrow the count with the
-        active browse filters, so it always agrees with
-        :meth:`search`.
-        """
-        fts_query = _fts_query_from(user_query)
-        if fts_query is None:
+        """Return how many stored opportunities match ``user_query``."""
+        if not search_concepts(user_query):
             return 0
-        params: list[object] = [fts_query]
-        if exclude_expired is not None:
-            params.append(exclude_expired.isoformat())
-        params.extend(filter_params)
+        where, params = self._where(
+            user_query,
+            primary_only=primary_only,
+            exclude_expired=exclude_expired,
+            filter_clause=filter_clause,
+            filter_params=filter_params,
+        )
         row = self.conn.execute(
-            _scoped(_COUNT_SQL, primary_only, exclude_expired, filter_clause),
-            params,
+            f"SELECT COUNT(*) AS n FROM opportunities o{where}", params
         ).fetchone()
         return int(row["n"])
 
@@ -381,27 +494,42 @@ class SearchIndex:
     # searching
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _highlight(text: str | None, concepts: list[list[str]]) -> str:
+        """Plain-text snippet with every matched stem wrapped in [ ]."""
+        if not text:
+            return ""
+        cleaned = " ".join(str(text).split())
+        aliases = [alt for concept in concepts for alt in concept]
+        for alt in sorted(aliases, key=len, reverse=True):
+            cleaned = re.sub(
+                rf"(?i)(?<![A-Za-z0-9])({re.escape(alt)}\w*)",
+                r"[\1]",
+                cleaned,
+            )
+        if len(cleaned) <= 260:
+            return cleaned
+        mark = cleaned.find("[")
+        start = max(0, (mark if mark >= 0 else 0) - 80)
+        snippet = cleaned[start : start + 260]
+        return ("..." if start > 0 else "") + snippet + "..."
+
     def search(
         self, user_query: str, limit: int = 20, offset: int = 0, *,
         primary_only: bool = True, exclude_expired: datetime | None = None,
         filter_clause: str | None = None,
         filter_params: Sequence[object] = (),
     ) -> list[SearchResult]:
-        """Search stored opportunities; best matches first.
+        """Strict AND search; best matches first.
 
-        ``user_query`` is free text: every word must be present (implicit
-        AND) and the last word matches as a prefix. Queries without word
-        tokens return no results. ``limit`` is clamped to
-        [0, 200]; ``offset`` pages through results. Negative
-        ``limit``/``offset`` raise ``ValueError``. ``primary_only``
-        (default) returns non-duplicate rows only. ``exclude_expired``
-        drops rows whose deadline already passed. ``filter_clause`` and
-        ``filter_params`` apply the browse filters (province, city,
-        category, sources, deadline window, ...) to the ranked hits, so
-        keyword search runs inside the active selection.
+        Every keyword concept must appear (as a word stem or one of its
+        explicit synonyms) in the title, organization, description or
+        extracted document text. Zero matches stay zero - no fuzzy or
+        related fallback. ``rank`` is negative relevance (lower is
+        better) with exact reference matches first.
         """
-        fts_query = _fts_query_from(user_query)
-        if fts_query is None:
+        concepts = search_concepts(user_query)
+        if not concepts:
             return []
         limit = int(limit)
         offset = int(offset)
@@ -410,32 +538,78 @@ class SearchIndex:
         limit = min(limit, _RESULT_LIMIT_MAX)
         if limit == 0:
             return []
-        params: list[object] = [normalize_reference(user_query), fts_query]
-        if exclude_expired is not None:
-            params.append(exclude_expired.isoformat())
-        params.extend(filter_params)
-        params.extend((limit, offset))
+        where, params = self._where(
+            user_query,
+            primary_only=primary_only,
+            exclude_expired=exclude_expired,
+            filter_clause=filter_clause,
+            filter_params=filter_params,
+        )
+        doc_sql = (
+            "(SELECT group_concat(d.extracted_text, ' ') FROM opportunity_documents d "
+            "WHERE d.opportunity_id = o.id)"
+        )
         rows = self.conn.execute(
-            _scoped(_ROW_SQL, primary_only, exclude_expired, filter_clause),
+            "SELECT o.id, o.external_id, o.source_id, o.title, o.organization, "
+            "o.description, o.deadline, o.location, o.category, "
+            "o.procurement_type, o.reference_number, o.source_url, "
+            f"{doc_sql} AS documents_text FROM opportunities o{where}",
             params,
         ).fetchall()
-        return [self._row_to_result(row) for row in rows]
+        aliases = [alt for concept in concepts for alt in concept]
+        exact_ref = normalize_reference(user_query)
 
-    @staticmethod
-    def _row_to_result(row: sqlite3.Row) -> SearchResult:
-        """Map one joined row onto a SearchResult."""
-        return SearchResult(
-            opportunity_id=int(row["id"]),
-            external_id=row["external_id"],
-            source_id=int(row["source_id"]),
-            title=row["title"],
-            organization=row["organization"],
-            snippet=row["snippet_text"],
-            deadline=row["deadline"],
-            location=row["location"],
-            category=row["category"],
-            procurement_type=row["procurement_type"],
-            reference_number=row["reference_number"],
-            source_url=row["source_url"],
-            rank=float(row["fts_rank"]),
-        )
+        def score(row: sqlite3.Row) -> float:
+            title = (row["title"] or "").lower()
+            org = (row["organization"] or "").lower()
+            desc = (row["description"] or "").lower()
+            docs = (row["documents_text"] or "").lower()
+            ref = (row["reference_number"] or "").lower()
+            points = 0
+            for alt in aliases:
+                pattern = _compiled(
+                    rf"(?<![a-z0-9]){re.escape(alt)}"
+                    + (r"(?![a-z0-9])" if len(alt) <= _SHORT_TOKEN_MAX_LEN else "")
+                )
+                points += len(pattern.findall(title)) * 10
+                points += len(pattern.findall(ref)) * 10
+                points += len(pattern.findall(org)) * 2
+                points += len(pattern.findall(desc))
+                points += min(len(pattern.findall(docs)), 5) * 0.5
+            if exact_ref and normalize_reference(row["reference_number"]) == exact_ref:
+                points += 1000
+            return float(points)
+
+        def total_score(row: sqlite3.Row) -> float:
+            desc_len = len((row["description"] or "").lower())
+            return (
+                score(row)
+                - min(desc_len, 5000) / 100000.0
+                - int(row["id"]) / 1000000000.0
+            )
+
+        scored = sorted(rows, key=lambda row: -total_score(row))
+        page = scored[offset : offset + limit]
+        results: list[SearchResult] = []
+        for row in page:
+            snippet = self._highlight(
+                row["description"] or row["title"], concepts
+            )
+            results.append(
+                SearchResult(
+                    opportunity_id=int(row["id"]),
+                    external_id=row["external_id"],
+                    source_id=int(row["source_id"]),
+                    title=row["title"],
+                    organization=row["organization"],
+                    snippet=snippet,
+                    deadline=row["deadline"],
+                    location=row["location"],
+                    category=row["category"],
+                    procurement_type=row["procurement_type"],
+                    reference_number=row["reference_number"],
+                    source_url=row["source_url"],
+                    rank=-total_score(row),
+                )
+            )
+        return results

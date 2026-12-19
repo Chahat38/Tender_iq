@@ -56,7 +56,14 @@ DOCUMENT_RE = re.compile(
 #: tender-document links would be missed.
 DOWNLOAD_RE = re.compile(
     r"/(pdf|download|downloads|file|files|attachment|attachments|document|"
-    r"documents)\?",
+    r"documents)(?:/|\?)",
+    re.IGNORECASE,
+)
+
+#: Anchor text that means "this link is a document" even when the URL has
+#: no extension (for example "/getfile/123").
+DOWNLOAD_TEXT_RE = re.compile(
+    r"\b(download|attachment|attached|view\s+document|open\s+document)\b",
     re.IGNORECASE,
 )
 
@@ -266,7 +273,12 @@ def extract_document_urls(html: str, base_url: str) -> list[str]:
         if urlsplit(absolute).scheme not in ("http", "https"):
             continue
         if tag.name == "a":
-            if not looks_like_document(absolute):
+            label = tag.get_text(" ", strip=True)
+            if not looks_like_document(absolute) and not (
+                DOWNLOAD_TEXT_RE.search(label or "")
+                and not urlsplit(absolute).path.strip("/")
+                == urlsplit(base_url).path.strip("/")
+            ):
                 continue
         elif _is_ignored_embed(absolute):
             continue

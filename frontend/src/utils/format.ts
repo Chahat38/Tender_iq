@@ -170,3 +170,60 @@ export function daysUntil(
 ): number | null {
   return daysLeft(deadline, now);
 }
+
+/** Human-readable file size for a document row. */
+export function formatBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) {
+    return "—";
+  }
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** Short file format label from a MIME type or filename. */
+export function documentFormat(
+  mimeType: string | null | undefined,
+  filename?: string | null,
+): string {
+  const mime = (mimeType ?? "").toLowerCase();
+  if (mime.includes("pdf")) return "PDF";
+  if (mime.includes("spreadsheetml") || mime.includes("ms-excel")) return "XLSX";
+  if (mime.includes("wordprocessingml") || mime.includes("msword")) return "DOCX";
+  if (mime.includes("html")) return "HTML";
+  const name = (filename ?? "").toLowerCase();
+  if (name.endsWith(".pdf")) return "PDF";
+  if (name.endsWith(".xlsx") || name.endsWith(".xls")) return "XLSX";
+  if (name.endsWith(".docx") || name.endsWith(".doc")) return "DOCX";
+  return mime ? mime.split("/").pop()?.toUpperCase() || "FILE" : "FILE";
+}
+
+/** Human label for a stored document status. */
+export function documentStatusLabel(status: string | null | undefined): string {
+  switch (status) {
+    case "ok":
+      return "ok";
+    case "blocked_robots":
+      return "Blocked by robots";
+    case "login_required":
+      return "Login required";
+    case "captcha_gated":
+      return "Captcha gated";
+    case "too_large":
+      return "Too large";
+    case "timeout":
+      return "Timeout";
+    case "unsupported":
+      return "Unsupported";
+    case "error":
+      return "Error";
+    case "failed":
+      return "Extraction failed";
+    default:
+      return status || "pending";
+  }
+}

@@ -1,45 +1,42 @@
 # Scheduled collection workflow for TenderScout AI (single shared database).
 #
-# Runs once a day (02:00 UTC = 07:00 PKT) on a single runner so every
-# source adapter writes into the SAME SQLite database, then:
+# Runs every 6 hours (00:00 / 06:00 / 12:00 / 18:00 UTC) on a single runner
+# so every source adapter writes into the SAME database, then:
 #   * expired opportunities (deadline already passed) are pruned,
+#   * stale undated rows are pruned,
 #   * the search index is rebuilt,
 #   * the fresh snapshot is committed and pushed (Vercel auto-deploys).
 #
-# A failing source must NEVER block the others or the snapshot push - each
-# source stands or falls on its own (operational alerts record the failure
-# via the ops layer; logs are uploaded as artifacts).
+# With DATABASE_URL set (production) the collector writes to Postgres,
+# NO snapshot is committed, and the API reads Postgres through the same
+# DATABASE_URL secret. Document that secret on both the collector
+# (GitHub Actions) and the Vercel API project.
 #
-# The crawler User-Agent contact address (CONTACT_EMAIL) is provided by
-# the workflow itself, so no repository secret is required to run it.
+# Each source stands or falls on its own: one failing source never blocks
+# the others or the snapshot push. A manual dispatch may set "sources" to
+# a comma/space separated list of adapter keys to re-run just those.
+#
 # Optional repository secrets:
-#   DATABASE_URL      - Supabase/Postgres DSN; when set the collector
-#                       writes to Postgres instead of the local SQLite
-#                       file, the snapshot commit+push step is skipped,
-#                       and the API should be pointed at Postgres too.
-#   SLACK_WEBHOOK_URL - where operational alerts (3 consecutive failed
-#                       runs) are delivered; without it alerts are only
-#                       logged and stored in operational_alerts.
-#
-# Note: scheduled workflows only fire from the repository's default
-# branch, and GitHub disables them automatically after 60 days of
-# repository inactivity.
+#   DATABASE_URL      - Supabase/Postgres DSN (collector + Vercel API)
+#   SLACK_WEBHOOK_URL - operational alerts
 
 name: collect
 
 on:
   schedule:
-    # Daily at 02:00 UTC (07:00 PKT). GitHub may delay cron runs a few
-    # minutes under runner load; that is acceptable for tenders.
-    - cron: "0 2 * * *"
-  workflow_dispatch: {}
+    # Every 6 hours.
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      sources:
+        description: "Adapter keys to run (space or comma separated); empty = all"
+        required: false
+        default: ""
+        type: string
 
-# The workflow writes: it commits and pushes the refreshed snapshot.
 permissions:
   contents: write
 
-# Never crawl with two overlapping runs (politeness rule): queue instead
-# of cancel so a manual dispatch waits its turn.
 concurrency:
   group: collect
   cancel-in-progress: false
@@ -47,11 +44,7 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    # Polite-crawl worst case (every page timing out + retries + detail
-    # enrichment + documents) is roughly two hours; 180 leaves headroom.
     timeout-minutes: 180
-    # Contact address used in the crawler User-Agent (polite-crawling
-    # rule). Baked in here so the run is fully self-contained.
     env:
       CONTACT_EMAIL: collector@tenderscout.local
 
@@ -69,9 +62,7 @@ jobs:
       - name: Install collector dependencies
         run: python -m pip install -r collector/requirements.txt
 
-      # Punjab eProcurement serves its pages through a TLS check that
-      # rejects generic HTTP clients; the adapter falls back to Google
-      # Chrome headless, which needs the browser present on the runner.
+      # Punjab eProcurement needs Chrome headless as its TLS fallback.
       - name: Install Google Chrome (punjab_eproc fallback)
         run: |
           if ! command -v google-chrome-stable >/dev/null 2>&1; then
@@ -81,37 +72,57 @@ jobs:
           fi
           google-chrome-stable --version
 
-      # Compliance gate (loud, non-zero exit): active + terms checked +
-      # no authentication + robots.txt allows per source. Records the
-      # robots verdict on the source row before anything is crawled. A
-      # gate failure only skips enforcement; the collect below still
-      # refuses at run time (so logs/artifacts stay complete).
+      # Restore the previous snapshot before crawling so a run accumulates
+      # on existing rows (upsert by source_id + external_id). Skipped when
+      # DATABASE_URL is set: Postgres is the persistent store then.
+      - name: Restore previous snapshot
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -n "$DATABASE_URL" ]; then
+            echo "DATABASE_URL set - using Postgres; snapshot restore skipped"
+            exit 0
+          fi
+          if [ -f collector/demo/db.tenderscout ]; then
+            cp collector/demo/db.tenderscout collector/tenderscout.db
+            echo "restored previous snapshot"
+          else
+            echo "no previous snapshot; starting fresh"
+          fi
+
       - name: Compliance gate (all sources)
         env:
           TENDERSCOUT_DB_PATH: collector/tenderscout.db
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
-          for source in ppra_epms kppra_active_tenders epads ajk_ppra gb_ppra pakrail pia sindh_sppra punjab_eproc ptcl ndma pof world_bank; do
+          for source in ppra_epms kppra_active_tenders epads epads_sindh epads_kp epads_gb epads_ajk ajk_ppra gb_ppra pakrail pia sindh_sppra punjab_eproc ptcl ndma pof world_bank; do
             python scripts/compliance_check.py --source "$source" || echo "compliance gate failed for $source (seen in collect logs)"
           done
 
-      # Full crawl: every adapter writes into the SAME database. Keep the
-      # DB path and adapter list in sync with collector/main.py ADAPTERS.
-      # Listing-level failures are isolated: one broken source does not
-      # stop the others or the snapshot push.
+      # Full crawl: every adapter writes into the SAME database. A manual
+      # dispatch may pass "sources" to re-run only those keys.
       - name: Collect all sources
         id: collect
         env:
           TENDERSCOUT_DB_PATH: collector/tenderscout.db
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          DISPATCH_SOURCES: ${{ inputs.sources }}
         shell: bash
         run: |
           mkdir -p collector/logs
           failed=0
-          for adapter in ppra_epms kppra_active_tenders epads ajk_ppra gb_ppra pakrail pia sindh_sppra punjab_eproc ptcl ndma pof world_bank; do
+          if [ -n "$DISPATCH_SOURCES" ]; then
+            adapters=$(echo "$DISPATCH_SOURCES" | tr ',' ' ')
+          else
+            adapters="ppra_epms kppra_active_tenders epads epads_sindh epads_kp epads_gb epads_ajk ajk_ppra gb_ppra pakrail pia sindh_sppra punjab_eproc ptcl ndma pof world_bank"
+          fi
+          for adapter in $adapters; do
             echo "===== $adapter ====="
-            # --enrich-limit caps detail-page fetches per source (bounded
-            # enrichment so a run never overruns the timeout).
+            if ! python scripts/compliance_check.py --offline --source "$adapter" >/dev/null 2>&1; then
+              echo "skipping $adapter: compliance gate says disabled"
+              continue
+            fi
             if python collector/main.py --adapter "$adapter" \
                 --enrich-details --enrich-limit 25 --prune-expired \
                 2>&1 | tee "collector/logs/collect-$adapter-$GITHUB_RUN_ID.log"; then
@@ -121,8 +132,13 @@ jobs:
               failed=1
             fi
           done
-          # A daily demo stays useful even if one source failed today.
           echo "source_failures=$failed" >> "$GITHUB_OUTPUT"
+
+      - name: Reclassify sectors (subject-only classifier)
+        env:
+          TENDERSCOUT_DB_PATH: collector/tenderscout.db
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: python collector/main.py --reclassify-sector || true
 
       - name: Backfill browse taxonomy
         env:
@@ -131,8 +147,10 @@ jobs:
         run: python collector/main.py --backfill-taxonomy || true
 
       - name: Final prune and index rebuild
-        run: |
-          python collector/main.py --prune-only
+        env:
+          TENDERSCOUT_DB_PATH: collector/tenderscout.db
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: python collector/main.py --prune-only || true
 
       - name: Fetch tender documents
         env:
@@ -141,9 +159,6 @@ jobs:
         run: |
           python collector/main.py --documents --docs-limit 100 || true
 
-      # Keep every run's log as an artifact (success or failure) so a
-      # silently degraded source can be inspected after the runner is
-      # destroyed.
       - name: Upload run logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -152,11 +167,9 @@ jobs:
           path: collector/logs/*.log
           if-no-files-found: warn
 
-      # Option A wiring: commit the refreshed snapshot and push so Vercel
-      # (git-connected) auto-deploys the API with the new data. Skipped
-      # when DATABASE_URL is set (Postgres serves the API directly).
+      # SQLite path only: commit refreshed snapshot. With DATABASE_URL set
+      # Postgres is the source of truth and no snapshot is committed.
       - name: Commit and push demo snapshot
-        if: ${{ !env.DATABASE_URL }}
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -167,10 +180,6 @@ jobs:
             exit 0
           fi
           cp collector/tenderscout.db collector/demo/db.tenderscout
-          # The author email must belong to a real GitHub account: Vercel
-          # refuses to deploy a commit whose author email is not verified,
-          # and a .local address is not. Use the repository owner's
-          # GitHub noreply address so the daily snapshot deploys.
           git config user.name "tenderscout-collector"
           git config user.email "chahat38@users.noreply.github.com"
           git add collector/demo/db.tenderscout

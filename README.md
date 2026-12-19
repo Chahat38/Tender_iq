@@ -126,10 +126,10 @@ every stored tender, write `sector` + `secondary_sector` +
 | `ajk_ppra` | AJ&K PPRA advertisements | live |
 | `gb_ppra` | GB PPRA procurements | live |
 | `pakrail` | Pakistan Railways tenders | live |
-| `pia` | PIA tenders | live |
+| `pia` | PIA tenders | disabled (robots.txt forbids) |
 | `sindh_sppra` | SPPRA Sindh e-procurement | live |
 | `punjab_eproc` | Punjab eProcurement (Punjab PPRA notices) | live |
-| `ptcl` | PTCL tenders | live |
+| `ptcl` | PTCL tenders | disabled (robots.txt forbids) |
 | `ndma` | NDMA tenders | live |
 | `pof` | Pakistan Ordnance Factories (POF) tenders, via the public PPRA EPMS listing | live |
 | `world_bank` | World Bank procurement notices (Pakistan) | live |
@@ -234,10 +234,15 @@ the records the same filters return.
 | `GET /opportunities` | newest-first page (filters, capped limit) |
 | `POST /opportunities/query` | same, JSON body with tri-state deadline filter |
 | `GET /opportunities/{id}` | one opportunity + documents + update history |
-| `GET /opportunities/{id}/analysis` | AI analysis of one opportunity |
-| `POST /opportunities/{id}/analysis` | read this tender's page and documents in the background (feature-flagged) |
+| `GET /opportunities/{id}/analysis` | stored analysis summary of one opportunity |
+| `POST /opportunities/{id}/analysis` | legacy wrapper around the staged fetch (background job, feature-flagged) |
 | `GET /opportunities/{id}/analysis/run` | progress and stored result of that read |
-| `GET /opportunities/{id}/documents` | document links with access and extraction state |
+| `POST /opportunities/{id}/fetch/start` | stage 1: read the stored `source_url`, save page details, list document candidates and nested viewers |
+| `POST /opportunities/{id}/fetch/document` | stage 2: download, hash, extract and store one candidate file |
+| `POST /opportunities/{id}/fetch/finish` | stage 3: index stored pages and save the analysis |
+| `GET /opportunities/{id}` | includes `fetched_details` read from the source page |
+| `GET /opportunities/{id}/documents` | document links with access, extraction, warnings, duplicate and content hash state |
+| `GET /documents/{id}/file` | download the stored content-addressed copy |
 | `POST /opportunities/{id}/chat` | answer a question from this tender's stored pages only |
 | `GET /search?q=` | FTS5 full-text search (bm25) |
 | `GET /locations` | city facet (`?include_all=true` = complete city list) |
@@ -277,7 +282,39 @@ crawling: `CONTACT_EMAIL`. Optional: `DATABASE_URL`,
 `TENDERSCOUT_DB_PATH`, `TENDERSCOUT_DOCUMENTS_DIR`, `OPENAI_API_KEY`,
 `OPENAI_BASE_URL`, `TENDERSCOUT_LLM_MODEL`, `SLACK_WEBHOOK_URL`,
 `TENDERSCOUT_RATE_LIMIT`, `TENDERSCOUT_CORS_ORIGINS` (comma-separated
-browser origins, default `*`), `TEST_DATABASE_URL` (Postgres tests only).
+browser origins, default `*`), `TEST_DATABASE_URL` (Postgres tests only),
+`TENDERSCOUT_STALE_NO_DEADLINE_DAYS` (default 30; undated rows older than
+this are pruned), `TENDERSCOUT_ADAPTIVE_K` (default 3 consecutive listing
+pages without an open tender before pagination stops) and
+`TENDERSCOUT_MAX_PAGES_<SOURCE>` (per-source safety cap, e.g.
+`TENDERSCOUT_MAX_PAGES_GB_PPRA`).
+
+### Continuous crawling and production persistence
+
+`.github/workflows/collect.yml` runs every 6 hours (`cron "0 */6 * * *"`).
+It restores the previous SQLite snapshot before crawling, upserts every
+row by `(source_id, external_id)` (new rows are created, changed rows are
+updated with change history, unchanged rows only refresh `last_seen_at`),
+prunes expired rows and stale undated rows, rebuilds the index and
+commits the refreshed snapshot. A manual **workflow_dispatch** run accepts
+a `sources` input (space/comma-separated adapter keys) to re-run only
+those sources.
+
+For production set `DATABASE_URL` as a repository secret for the
+collector workflow **and** as an environment variable on the Vercel API
+project. With `DATABASE_URL` set the collector writes to Postgres, no
+snapshot is restored or committed, and the API reads the same database.
+Apply the migrations under `supabase/migrations/` in filename order
+(including `012_crawl_quality.sql`, which adds `sector_confidence` and
+document `kind`).
+
+`python collector/main.py --coverage-report` prints per source: last-run
+listed/found vs stored/open/expired/new/updated and any error. After a
+crawl, run `python collector/main.py --reclassify-sector` to re-run the
+subject-only classifier over stored rows. Keyword search is strict AND
+across every word (word stems) in title, organization, description and
+extracted document text; the only synonyms are the documented
+`SYNONYMS` map in `collector/search.py`.
 
 The on-demand document read is off by default. Set
 `TENDERSCOUT_ANALYSIS_ENABLED=1` and a shared
@@ -285,6 +322,18 @@ The on-demand document read is off by default. Set
 `VITE_ANALYSIS_TOKEN`. `GEMINI_API_KEY` (or an OpenAI-compatible key)
 enables the model pass; without a key the label-value fallback runs.
 `TENDERSCOUT_ANALYSIS_ALLOW_UNAUTHENTICATED=1` is for a local test only.
+The old `/ai/analyze`, `/ai/dedup` and `/ai/rfp` routes were removed.
+
+Fetch runs are staged for serverless hosts: the UI sends only the
+opportunity id, the backend always uses the stored `source_url`, saves
+page label/value details in `opportunity_detail_fields` and downloaded
+document metadata/warnings in `opportunity_documents`, and keeps run
+state in `opportunity_fetch_runs` (migration 011). A finished fetch is
+cached for `TENDERSCOUT_FETCH_CACHE_SECONDS` (default 600); Refresh
+sends `force=true`. Limits: `TENDERSCOUT_FETCH_RUNS_PER_MINUTE` (default
+5 starts per IP per minute) and `TENDERSCOUT_FETCH_CONCURRENT` (default
+2 active runs). `python collector/scripts/doc_coverage.py [--json]`
+reports document-link coverage and captcha/login gating per source.
 
 The same feature flag enables the on-demand RAG path for every source,
 including EPADS. Each document is chunked and stored per tender in
@@ -293,9 +342,9 @@ their existing chunks and embeddings; only new or changed documents
 are extracted and embedded. Chat retrieval is limited to the selected
 `opportunity_id`. `TENDERSCOUT_EMBEDDING_MODEL` overrides the embedding
 model (default `gemini-embedding-001`); without a key, chunks are still
-stored and retrieval uses BM25 only. Apply migration 007 to Postgres
-before enabling the feature there; production migrations are not
-automatic.
+stored and retrieval uses BM25 only. Apply migrations 007 and 011 to
+Postgres before enabling the feature there; production migrations are
+not automatic.
 
 ## Testing & CI
 
@@ -314,9 +363,11 @@ polite listing pass → bookkeeping) once per registered source, so
   migration SQL, offline suite; a second job runs the `postgres`
   RLS/storage tests against a disposable Postgres 16 service
   container (no `TEST_DATABASE_URL` needed in CI).
-* `.github/workflows/collect.yml` — scheduled per-source matrix:
-  compliance gate → collect (`--enrich-details`) → document fetch →
-  log/database artifacts; alerts via `SLACK_WEBHOOK_URL`.
+* `.github/workflows/collect.yml` — every 6 hours, single runner:
+  restore snapshot → compliance gate → collect every source (upsert) →
+  reclassify sectors → prune expired/stale rows → document fetch →
+  commit snapshot (skipped when `DATABASE_URL` is set); alerts via
+  `SLACK_WEBHOOK_URL`. Manual dispatch can pass `sources`.
 
 ## Deploy to Vercel
 

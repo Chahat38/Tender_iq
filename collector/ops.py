@@ -165,7 +165,19 @@ def run_source(
         **run_options,
     )
     finished_at = utc_now_iso()
-    error_message = "; ".join(result.errors) or None
+    # Zero-row guard: a run that suddenly returns no rows at all is a
+    # failure, not a healthy empty source. Previously stored rows stay
+    # untouched; the source health page shows the failed run.
+    zero_rows = result.found == 0
+    errors = list(result.errors)
+    warning = getattr(adapter, "last_warning", None)
+    if warning:
+        errors.extend([warning] if isinstance(warning, str) else list(warning))
+    if zero_rows:
+        errors.append("zero-row guard: listing returned 0 rows")
+        result.failed = max(result.failed, 1)
+    result.errors = errors
+    error_message = "; ".join(errors) or None
     fetch_log_id = storage.log_fetch(
         source_id,
         started_at,

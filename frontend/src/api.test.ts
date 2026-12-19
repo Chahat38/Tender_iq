@@ -2,10 +2,9 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  aiAnalyze,
-  aiDedup,
-  aiGenerateRfp,
   ApiError,
+  fetchTenderDocument,
+  finishTenderFetch,
   getDuplicates,
   getFacets,
   getNotifications,
@@ -15,6 +14,7 @@ import {
   listProcurementTypes,
   listSources,
   searchOpportunities,
+  startTenderFetch,
 } from "./api";
 
 const fetchMock = vi.fn();
@@ -228,41 +228,42 @@ describe("listProcurementTypes", () => {
   });
 });
 
-describe("ai assist endpoints", () => {
-  it("POSTs an analyze request with a JSON body", async () => {
+describe("tender fetch endpoints", () => {
+  it("starts a staged fetch for one opportunity", async () => {
     fetchMock.mockResolvedValue(
-      jsonResponse({ opportunity_id: 2, llm_available: false, keywords: [] }),
+      jsonResponse({ run_id: "run-1", cached: false, candidates: [] }),
     );
-    await aiAnalyze(2);
+    await startTenderFetch(2, false);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("/api/ai/analyze/2");
+    expect(url).toBe("/api/opportunities/2/fetch/start");
     expect(init.method).toBe("POST");
     expect(init.headers).toMatchObject({ "Content-Type": "application/json" });
-    expect(JSON.parse(String(init.body))).toEqual({});
+    expect(JSON.parse(String(init.body))).toEqual({ force: false });
   });
 
-  it("POSTs a dedup verification for the chosen opportunity ids", async () => {
+  it("fetches one candidate document of a run", async () => {
     fetchMock.mockResolvedValue(
-      jsonResponse({ llm_available: false, same_tender: true }),
+      jsonResponse({ run_id: "run-1", candidate_index: 1, status: "ok" }),
     );
-    await aiDedup([4, 9]);
-    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    await fetchTenderDocument(2, "run-1", 1);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/opportunities/2/fetch/document");
     expect(init.method).toBe("POST");
     expect(JSON.parse(String(init.body))).toEqual({
-      opportunity_ids: [4, 9],
+      run_id: "run-1",
+      candidate_index: 1,
     });
   });
 
-  it("POSTs an RFP draft request with company context", async () => {
-    fetchMock.mockResolvedValue(jsonResponse({ document_title: "Bid" }));
-    await aiGenerateRfp(2, "Solar Works Pvt Ltd", ["Solar panels"]);
-    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+  it("finishes a staged fetch run", async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse({ run_id: "run-1", status: "ready" }),
+    );
+    await finishTenderFetch(2, "run-1");
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/opportunities/2/fetch/finish");
     expect(init.method).toBe("POST");
-    expect(JSON.parse(String(init.body))).toEqual({
-      opportunity_id: 2,
-      company_name: "Solar Works Pvt Ltd",
-      capabilities: ["Solar panels"],
-    });
+    expect(JSON.parse(String(init.body))).toEqual({ run_id: "run-1" });
   });
 });
 

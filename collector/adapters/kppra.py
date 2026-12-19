@@ -1,6 +1,6 @@
 """KPPRA active tenders - one adapter for the Khyber Pakhtunkhwa PPRA.
 
-Source: ``http://kppra.gov.pk/kppra/activetenders.php`` - the KP Public
+Source: ``https://kppra.gov.pk/activetenders`` - the KP Public
 Procurement Regulatory Authority's public "Active Tenders" listing.
 
 Verified facts (2026-10-06, robots.txt absent -> no declared rules):
@@ -46,15 +46,14 @@ from .base import FIXTURES_DIR, SourceAdapter
 logger = logging.getLogger(__name__)
 
 SOURCE_NAME = "KPPRA Active Tenders"
-BASE_URL = "http://kppra.gov.pk"
-#: ``<base href="/kppra/">`` on every page - relative hrefs resolve here.
-ORIGIN_PATH = "/kppra/"
-LISTING_PATH = "/kppra/activetenders.php"
-#: Verbatim pager pattern observed in the page's tfoot.
-PAGE_PATH_TEMPLATE = "/kppra/activetenders.php/?&sort=&order=&&p={page}"
-#: The site's own search form (GET + ``search=Search``) filtered to a
-#: single tender - verified 2026-10-06 ("Showing 1 - 1 of 1").
-REF_URL_TEMPLATE = "/kppra/activetenders.php?tender_ref={ref}&search=Search"
+BASE_URL = "https://kppra.gov.pk"
+#: The site now serves the listing from the root, not the old /kppra/
+#: path, and renders all active tenders on one page.
+ORIGIN_PATH = "/"
+LISTING_PATH = "/activetenders"
+PAGE_PATH_TEMPLATE = "/activetenders"
+#: The site's own search form filtered to one tender.
+REF_URL_TEMPLATE = "/activetenders?tender_ref={ref}&search=Search"
 
 #: Listing fixtures (page snapshots) read in offline mode, sorted by name.
 OFFLINE_LISTING_GLOB = "kppra_listing*.html"
@@ -160,14 +159,16 @@ class KppraActiveTendersAdapter(SourceAdapter):
                 listings.extend(self._parse_listing_page(path.read_text(encoding="utf-8")))
             return listings
 
-        listings = []
-        for page in range(1, self.MAX_LISTING_PAGES + 1):
-            html = self.get_html(f"{self.base_url}{PAGE_PATH_TEMPLATE.format(page=page)}")
-            rows = self._parse_listing_page(html)
-            if not rows:
-                break
-            listings.extend(rows)
-        return listings
+        # The new listing renders every active tender on one page (no pager).
+        html = self.get_html(f"{self.base_url}{LISTING_PATH}")
+        rows = self._parse_listing_page(html)
+        if not rows:
+            raise RuntimeError(
+                "KPPRA active-tenders page parsed 0 rows "
+                f"({len(html)} bytes received): table missing or layout "
+                "changed - refusing to report a silent empty result."
+            )
+        return rows
 
     # ------------------------------------------------------------------
     # listing-page parsing
@@ -183,7 +184,10 @@ class KppraActiveTendersAdapter(SourceAdapter):
         soup = BeautifulSoup(html, "lxml")
         table = self._find_results_table(soup)
         if table is None:
-            return []
+            raise ValueError(
+                "KPPRA active-tenders page has no results table (marked up "
+                "table with thead); page blocked, JS-rendered or changed."
+            )
         headers = [
             th.get_text(" ", strip=True).lower() for th in table.select("thead th")
         ]

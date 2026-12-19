@@ -8,12 +8,15 @@ schema.
 from __future__ import annotations
 
 import logging
+import os
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from dateutil.tz import gettz
 from http_client import PoliteClient
 from models import NormalizedOpportunity, RawListing
 from taxonomy import enrich_taxonomy
@@ -28,6 +31,48 @@ logger = logging.getLogger(__name__)
 #: Directory holding saved HTML fixtures used for offline development and
 #: tests. Tests and offline runs never touch the live network.
 FIXTURES_DIR = Path(__file__).resolve().parents[1] / "fixtures"
+
+#: Default safety cap for adaptive pagination. Adapters stop earlier once
+#: K consecutive pages carry no open tender; this cap only protects against
+#: misbehaving sites. Override per source with
+#: ``TENDERSCOUT_MAX_PAGES_<SOURCE>`` (e.g. TENDERSCOUT_MAX_PAGES_GB_PPRA).
+DEFAULT_MAX_PAGES = 200
+DEFAULT_ADAPTIVE_K = 3
+
+_KARACHI_TZ = gettz("Asia/Karachi")
+
+
+def env_page_cap(source_key: str, default: int = DEFAULT_MAX_PAGES) -> int:
+    """Read ``TENDERSCOUT_MAX_PAGES_<SOURCE>``, capped at a safe minimum."""
+    key = re.sub(r"[^A-Za-z0-9]+", "_", source_key).strip("_").upper()
+    raw = os.environ.get(f"TENDERSCOUT_MAX_PAGES_{key}")
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(1, value)
+
+
+def adaptive_k() -> int:
+    """Consecutive no-open pages before pagination stops (default 3)."""
+    raw = os.environ.get("TENDERSCOUT_ADAPTIVE_K")
+    try:
+        return max(1, int(raw)) if raw else DEFAULT_ADAPTIVE_K
+    except ValueError:
+        return DEFAULT_ADAPTIVE_K
+
+
+def deadline_is_open(deadline: datetime | None, today: date | None = None) -> bool:
+    """True when a deadline is in the future (or same day) or absent."""
+    if deadline is None:
+        return True
+    if today is None:
+        today = datetime.now(_KARACHI_TZ).date()
+    if deadline.tzinfo is not None:
+        deadline = deadline.astimezone(_KARACHI_TZ)
+    return deadline.date() >= today
 
 
 @dataclass
@@ -69,6 +114,17 @@ class SourceAdapter(ABC):
 
     source_name: str
     base_url: str
+    #: Registry key used for ``TENDERSCOUT_MAX_PAGES_<SOURCE>`` overrides.
+    source_key: str = ""
+
+    def page_cap(self, default: int = DEFAULT_MAX_PAGES) -> int:
+        """Safety page cap for this source (env override, then default)."""
+        return env_page_cap(self.source_key or self.source_name, default)
+
+    @staticmethod
+    def adaptive_k() -> int:
+        """Consecutive no-open pages before adaptive pagination stops."""
+        return adaptive_k()
 
     def __init__(
         self,

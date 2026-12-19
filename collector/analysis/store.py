@@ -18,13 +18,19 @@ def save_status(
     status: str,
     stage: str | None = None,
     error_message: str | None = None,
+    research_session_id: str | None = None,
+    research_expires_at: str | None = None,
+    research_progress: str | None = None,
 ) -> None:
-    """Record the job stage so the UI can show progress."""
+    """Record job stage and minimal session metadata for the UI."""
     storage.upsert_tender_analysis(
         opportunity_id,
         status=status,
         stage=stage,
         error_message=error_message,
+        research_session_id=research_session_id,
+        research_expires_at=research_expires_at,
+        research_progress=research_progress,
     )
 
 
@@ -37,8 +43,11 @@ def save_result(
     sources: dict[str, Any],
     provider: str | None,
     model: str | None,
+    research_session_id: str | None = None,
+    research_expires_at: str | None = None,
+    research_progress: str | None = None,
 ) -> None:
-    """Store the finished analysis (fields, sources, fingerprint)."""
+    """Store the finished analysis (fields, minimal sources, fingerprint)."""
     storage.upsert_tender_analysis(
         opportunity_id,
         status="ready",
@@ -48,6 +57,9 @@ def save_result(
         sources=json.dumps(sources),
         provider=provider,
         model=model,
+        research_session_id=research_session_id,
+        research_expires_at=research_expires_at,
+        research_progress=research_progress,
     )
 
 

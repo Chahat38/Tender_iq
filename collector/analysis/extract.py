@@ -25,6 +25,22 @@ logger = logging.getLogger(__name__)
 MIN_TEXT_CHARS = 40
 
 
+def _pdf_page_count(data: bytes) -> int | None:
+    """Best-effort total page count, used only to report truncation."""
+    try:
+        from pypdf import PdfReader
+
+        return len(PdfReader(io.BytesIO(data)).pages)
+    except Exception:  # noqa: BLE001 - reporting only, never fatal
+        try:
+            import pdfplumber
+
+            with pdfplumber.open(io.BytesIO(data)) as pdf:
+                return len(pdf.pages)
+        except Exception:  # noqa: BLE001
+            return None
+
+
 @dataclass
 class ExtractedDocument:
     """Text read from one fetched document."""
@@ -33,6 +49,7 @@ class ExtractedDocument:
     method: str | None = None
     status: str = "ok"
     reason: str | None = None
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def text(self) -> str:
@@ -128,7 +145,9 @@ def _merge_tables(pages: list[PageText], tables: list[PageText]) -> list[PageTex
     return merged
 
 
-def _excel_pages(data: bytes, *, max_pages: int) -> ExtractedDocument:
+def _excel_pages(
+    data: bytes, *, max_pages: int, settings: AnalysisSettings | None = None
+) -> ExtractedDocument:
     try:
         import openpyxl
     except ImportError:  # optional dependency
@@ -144,8 +163,21 @@ def _excel_pages(data: bytes, *, max_pages: int) -> ExtractedDocument:
             cells = [str(value).strip() for value in row if value not in (None, "")]
             if cells:
                 lines.append(" | ".join(cells))
-        pages.append(PageText(number, "\n".join(lines), "text"))
-    return ExtractedDocument(pages=pages, method="text")
+        body = "\n".join(lines)
+        pages.append(
+            PageText(
+                number,
+                f"SHEET: {sheet.title}\n{body}" if body else f"SHEET: {sheet.title}",
+                "text",
+            )
+        )
+    warnings: list[str] = []
+    if len(book.worksheets) > settings.max_pages:
+        warnings.append(
+            f"Only {settings.max_pages} of {len(book.worksheets)} sheets were read; "
+            "the rest were left unprocessed by the configured page cap."
+        )
+    return ExtractedDocument(pages=pages, method="text", warnings=warnings)
 
 
 def extract_document(
@@ -175,20 +207,45 @@ def extract_document(
                 pages = extract_pdf_pages(data, ocr=reader_ocr)
             except ValueError as exc:
                 return ExtractedDocument(status="failed", reason=str(exc))
+        warnings: list[str] = []
+        total = _pdf_page_count(data)
+        if total is not None and total > settings.max_pages:
+            warnings.append(
+                f"Only {settings.max_pages} of {total} pages were processed; "
+                f"{total - settings.max_pages} pages were left unprocessed by the "
+                "configured page cap."
+            )
         pages = pages[: settings.max_pages]
         pages = _merge_tables(pages, _pdfplumber_pages(data, max_pages=settings.max_pages))
         method = "ocr" if any(page.method == "ocr" for page in pages) else "text"
-        return ExtractedDocument(pages=pages, method=method)
+        return ExtractedDocument(pages=pages, method=method, warnings=warnings)
 
     if mime_type in ("application/vnd.ms-excel",) or "spreadsheetml" in mime_type:
-        return _excel_pages(data, max_pages=settings.max_pages)
+        return _excel_pages(
+            data, max_pages=settings.max_pages, settings=settings
+        )
 
     if "wordprocessingml" in mime_type or mime_type == "application/msword":
         try:
             import docx
 
             document = docx.Document(io.BytesIO(data))
-            text = "\n".join(p.text for p in document.paragraphs).strip()
+            paragraphs = "\n".join(
+                paragraph.text for paragraph in document.paragraphs
+            ).strip()
+            table_lines: list[str] = []
+            for table in document.tables:
+                for row in table.rows:
+                    cells = [
+                        cell.text.strip()
+                        for cell in row.cells
+                        if cell.text.strip()
+                    ]
+                    if cells:
+                        table_lines.append(" | ".join(cells))
+            text = "\n".join(
+                part for part in (paragraphs, "\n".join(table_lines)) if part
+            ).strip()
         except ImportError:
             return ExtractedDocument(status="unsupported", reason="python-docx missing")
         except Exception as exc:  # noqa: BLE001 - not every zip is a docx
@@ -196,10 +253,16 @@ def extract_document(
         return ExtractedDocument(pages=[PageText(1, text, "text")], method="text")
 
     if mime_type.startswith(("text/html", "application/xhtml")):
-        text = html_text(
-            data.decode("utf-8", errors="replace"),
-            cap=settings.max_document_chars,
+        raw_html = data.decode("utf-8", errors="replace")
+        text = html_text(raw_html, cap=settings.max_document_chars)
+        warnings: list[str] = []
+        if len(raw_html) > settings.max_document_chars:
+            warnings.append(
+                "The HTML page exceeded the configured character cap; the "
+                "unprocessed remainder was not silently treated as evidence."
+            )
+        return ExtractedDocument(
+            pages=[PageText(1, text, "text")], method="html", warnings=warnings
         )
-        return ExtractedDocument(pages=[PageText(1, text, "text")], method="html")
 
     return ExtractedDocument(status="unsupported", reason=f"no reader for {mime_type}")

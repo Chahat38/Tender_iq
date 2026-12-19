@@ -264,9 +264,9 @@ class TestOpportunityList:
         assert "702" in ids
         assert "703" in ids
 
-    def test_explicit_window_overrides_live_default(self, harness) -> None:
-        # A caller who asks for an explicit historical window still gets
-        # the past rows (the live default only applies to open queries).
+    def test_explicit_window_still_hides_expired(self, harness) -> None:
+        # Expired rows are never returned, even with an explicit window
+        # that covers their old deadline.
         harness.add(
             deadline=datetime(2020, 3, 1, tzinfo=timezone.utc), external_id="801"
         )
@@ -275,9 +275,9 @@ class TestOpportunityList:
         )
         rows = harness.client.get(
             "/opportunities",
-            params={"deadline_before": "2030-01-01T00:00:00Z"},
+            params={"deadline_before": "2100-01-01T00:00:00Z"},
         ).json()["opportunities"]
-        assert [row["external_id"] for row in rows] == ["801"]
+        assert [row["external_id"] for row in rows] == ["802"]
 
     def test_exclude_expired_compares_instants_not_local_labels(self, harness) -> None:
         # Deadlines carry a +05:00 offset; the live fetch must compare
@@ -359,22 +359,22 @@ class TestOpportunityList:
 
     def test_deadline_window_filters(self, harness) -> None:
         harness.add(
-            deadline=datetime(2026, 10, 1, tzinfo=timezone.utc),
+            deadline=datetime(2099, 10, 1, tzinfo=timezone.utc),
             external_id="301",
         )
         harness.add(
-            deadline=datetime(2026, 11, 1, tzinfo=timezone.utc),
+            deadline=datetime(2099, 11, 1, tzinfo=timezone.utc),
             external_id="302",
         )
         harness.add(deadline=None, external_id="303")
         before = harness.client.get(
             "/opportunities",
-            params={"deadline_before": "2026-10-15T00:00:00Z"},
+            params={"deadline_before": "2099-10-15T00:00:00Z"},
         ).json()
         assert [r["external_id"] for r in before["opportunities"]] == ["301"]
         after = harness.client.get(
             "/opportunities",
-            params={"deadline_after": "2026-10-15T00:00:00Z"},
+            params={"deadline_after": "2099-10-15T00:00:00Z"},
         ).json()
         assert [r["external_id"] for r in after["opportunities"]] == ["302"]
 
@@ -437,7 +437,7 @@ class TestOpportunityQueryPost:
     def test_deadline_after_false_hides_undated_rows(self, harness) -> None:
         harness.add(deadline=None, external_id="402")
         harness.add(
-            deadline=datetime(2026, 12, 1, tzinfo=timezone.utc),
+            deadline=datetime(2099, 12, 1, tzinfo=timezone.utc),
             external_id="403",
         )
         rows = harness.client.post(
@@ -447,14 +447,14 @@ class TestOpportunityQueryPost:
 
     def test_deadline_after_datetime_is_lower_bound(self, harness) -> None:
         harness.add(
-            deadline=datetime(2026, 10, 1, tzinfo=timezone.utc),
+            deadline=datetime(2099, 10, 1, tzinfo=timezone.utc),
             external_id="404",
         )
         harness.add(
-            deadline=datetime(2026, 11, 1, tzinfo=timezone.utc),
+            deadline=datetime(2099, 11, 1, tzinfo=timezone.utc),
             external_id="405",
         )
-        body = {"deadline_after": "2026-10-15T00:00:00Z"}
+        body = {"deadline_after": "2099-10-15T00:00:00Z"}
         rows = harness.client.post(
             "/opportunities/query", json=body
 ).json()["opportunities"]
@@ -804,16 +804,15 @@ class TestConcurrency:
 
 
 class TestReadOnly:
-    #: The /ai/* endpoints take JSON bodies (POST) but are stateless
-    #: compute - they never write to the database, so the read-only
-    #: contract is unaffected (same carve-out as /opportunities/query).
+    #: On-demand fetch/analysis writes only its own new tables and stays
+    #: behind TENDERSCOUT_ANALYSIS_ENABLED plus a shared token.
     _AI_POST_PATHS = {
-        "/ai/analyze/{opportunity_id}",
-        "/ai/dedup",
-        "/ai/rfp",
-        # On-demand analysis writes only its own new tables and stays
-        # behind TENDERSCOUT_ANALYSIS_ENABLED plus a shared token.
         "/opportunities/{opportunity_id}/analysis",
+        "/opportunities/{opportunity_id}/analysis/cleanup",
+        "/opportunities/{opportunity_id}/analysis/cancel",
+        "/opportunities/{opportunity_id}/fetch/start",
+        "/opportunities/{opportunity_id}/fetch/document",
+        "/opportunities/{opportunity_id}/fetch/finish",
         "/opportunities/{opportunity_id}/chat",
         # The one deliberate write: the product spec requires a
         # user-submitted "wrong industry" correction.

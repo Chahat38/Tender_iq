@@ -178,10 +178,16 @@ class TestNotifications:
             title="Fresh tender", published_at=now - timedelta(days=1),
             deadline=now + timedelta(days=5), external_id="FRESH",
         )
-        harness.add(
+        old = harness.add(
             title="Old tender", published_at=now - timedelta(days=60),
             deadline=now + timedelta(days=50), external_id="OLD",
         )
+        # "New" means first seen in the window, not published date.
+        harness.storage.conn.execute(
+            "UPDATE opportunities SET first_seen_at = ? WHERE id = ?",
+            ((now - timedelta(days=60)).isoformat(), old),
+        )
+        harness.storage.conn.commit()
         body = harness.client.get(
             "/notifications", params={"window_days": 7}
         ).json()
@@ -211,58 +217,15 @@ class TestNotifications:
         assert body["new_total"] == 1
 
 
-class TestAiAssist:
-    def test_ai_analyze_works_deterministically_without_key(self, harness) -> None:
-        opportunity_id = harness.add(
-            title="Supply of medical equipment", external_id="AI1"
-        )
-        body = harness.client.post(
-            f"/ai/analyze/{opportunity_id}"
-        ).json()
-        assert body["provider"] == "deterministic"
-        assert body["llm_available"] is False
-        assert body["model"] == "deterministic-v1"
-        assert body["opportunity_id"] == opportunity_id
-        assert body["category"] is not None
-        assert isinstance(body["summary"], str) and body["summary"]
-        assert isinstance(body["red_flags"], list)
+class TestOldAiRoutesRemoved:
+    """The old AI extras are gone: every /ai/* path answers 404."""
 
-    def test_ai_analyze_unknown_is_404(self, harness) -> None:
-        assert harness.client.post("/ai/analyze/98765").status_code == 404
-
-    def test_ai_dedup_deterministic_same_reference(self, harness) -> None:
-        a = harness.add(title="Road upgrade", external_id="R-10",
-                        reference_number="RD-2026-10")
-        b = harness.add(title="Road upgrade", source_name="Mirror Source",
-                        external_id="R-10-b", reference_number="RD-2026-10")
-        body = harness.client.post(
-            "/ai/dedup", json={"opportunity_ids": [a, b]}
-        ).json()
-        assert body["same_tender"] is True
-        assert body["canonical"]["title"] == "Road upgrade"
-        assert body["listings"][0]["opportunity_id"] == a
-
-    def test_ai_dedup_deterministic_distinct_titles(self, harness) -> None:
-        a = harness.add(title="Supply of laptops", external_id="L1",
-                        reference_number="L-1")
-        b = harness.add(title="Construction of a bridge", source_name="Mirror",
-                        external_id="L2", reference_number="B-2")
-        body = harness.client.post(
-            "/ai/dedup", json={"opportunity_ids": [a, b]}
-        ).json()
-        assert body["same_tender"] is False
-
-    def test_ai_dedup_needs_two_known_ids(self, harness) -> None:
-        a = harness.add(title="Anything", external_id="ANY")
-        response = harness.client.post(
-            "/ai/dedup", json={"opportunity_ids": [a, 999999]}
-        )
-        assert response.status_code == 422
-
-    def test_ai_rfp_without_key_is_503(self, harness) -> None:
-        opportunity_id = harness.add(title="Supply of generators", external_id="G")
-        response = harness.client.post(
-            "/ai/rfp", json={"opportunity_id": opportunity_id,
-                            "company_name": "Acme", "capabilities": ["generators"]}
-        )
-        assert response.status_code == 503
+    def test_ai_routes_are_404(self, harness) -> None:
+        opportunity_id = harness.add(title="Supply of laptops", external_id="AI1")
+        assert harness.client.post(f"/ai/analyze/{opportunity_id}").status_code == 404
+        assert harness.client.post(
+            "/ai/dedup", json={"opportunity_ids": [opportunity_id, opportunity_id + 1]}
+        ).status_code == 404
+        assert harness.client.post(
+            "/ai/rfp", json={"opportunity_id": opportunity_id}
+        ).status_code == 404

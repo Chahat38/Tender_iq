@@ -1011,3 +1011,40 @@ def test_pipeline_reports_embedding_progress_stage(
     assert "reading_documents" in stages
     assert "embedding_documents" in stages
     assert "analyzing" in stages
+
+
+def test_epads_hook_reuses_fetched_page_without_second_get(
+    storage, opportunity_id, monkeypatch
+) -> None:
+    """An adapter able to parse HTML must not re-fetch through its own client.
+
+    Regression guard: making EPADS a detail-capable adapter previously let
+    discover() call enrich_listing(), which used a fresh PoliteClient and
+    added an extra, unfetched document to the result.
+    """
+    from adapters.epads import EpadsAdapter
+
+    monkeypatch.setattr(
+        "analysis.pipeline.adapter_for", lambda source_name: EpadsAdapter(offline=True)
+    )
+    html = (
+        "<html><body><p>Bids are invited from registered firms for the "
+        "supply of 200 laptops with a two percent bid security.</p>"
+        '<a href="https://pa.epads.gov.pk/boq.pdf">BOQ</a></body></html>'
+    )
+    client = FakeClient(
+        {SOURCE_URL: FakeResponse(text=html, url=SOURCE_URL)}
+    )
+
+    def forbid_fetch(*args, **kwargs):  # noqa: ANN002, ANN003
+        raise AssertionError("adapter must not re-fetch during discovery")
+
+    adapter = EpadsAdapter(offline=True)
+    monkeypatch.setattr(adapter, "enrich_listing", forbid_fetch)
+    monkeypatch.setattr("analysis.pipeline.adapter_for", lambda source_name: adapter)
+
+    result = analyze_opportunity(
+        storage, opportunity_id, client=client, use_ocr=False
+    )
+    assert result["status"] == "ready"
+    assert result["documents"][0]["url"] == "https://pa.epads.gov.pk/boq.pdf"

@@ -17,6 +17,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
+from .errors import AnalysisCancelled
 from .pipeline import analyze_opportunity
 from .store import save_status
 
@@ -43,6 +44,7 @@ class AnalysisJobs:
         )
         self._lock = threading.Lock()
         self._futures: dict[int, Future[Any]] = {}
+        self._cancel_events: dict[int, threading.Event] = {}
 
     def is_running(self, opportunity_id: int) -> bool:
         """True when a job for this tender is queued or still running."""
@@ -56,16 +58,46 @@ class AnalysisJobs:
             future = self._futures.get(opportunity_id)
             if future is not None and not future.done():
                 return False
+            cancel_event = threading.Event()
+            self._cancel_events[opportunity_id] = cancel_event
             self._futures[opportunity_id] = self._executor.submit(
-                self._run, opportunity_id, force
+                self._run, opportunity_id, force, cancel_event
             )
         return True
 
-    def _run(self, opportunity_id: int, force: bool) -> None:
+    def cancel(self, opportunity_id: int) -> bool:
+        """Request cancellation. Queued work is removed; running work stops at a checkpoint."""
+        with self._lock:
+            event = self._cancel_events.get(opportunity_id)
+            future = self._futures.get(opportunity_id)
+            if event is None or future is None or future.done():
+                return False
+            event.set()
+            return bool(future.cancel()) or True
+
+    def _run(
+        self,
+        opportunity_id: int,
+        force: bool,
+        cancel_event: threading.Event,
+    ) -> None:
         """Run one analysis and never let an exception escape the worker."""
         storage = self._storage_factory()
         try:
-            self._analyzer(storage, opportunity_id, force=force)
+            self._analyzer(
+                storage,
+                opportunity_id,
+                force=force,
+                cancel_event=cancel_event,
+            )
+        except AnalysisCancelled:
+            save_status(
+                storage,
+                opportunity_id,
+                status="cancelled",
+                stage="cancelled",
+                error_message="cancelled by user",
+            )
         except Exception as exc:  # noqa: BLE001 - report, never crash the worker
             logger.exception("tender analysis failed for %s", opportunity_id)
             try:
@@ -79,6 +111,8 @@ class AnalysisJobs:
             except Exception:  # noqa: BLE001 - storage failure is logged only
                 logger.exception("could not store failure for %s", opportunity_id)
         finally:
+            with self._lock:
+                self._cancel_events.pop(opportunity_id, None)
             try:
                 storage.close()
             except Exception:  # noqa: BLE001 - close is best effort

@@ -35,7 +35,7 @@ from dateutil import parser as date_parser
 from dateutil.tz import gettz
 from models import NormalizedOpportunity, RawListing
 
-from .base import FIXTURES_DIR, SourceAdapter
+from .base import FIXTURES_DIR, SourceAdapter, deadline_is_open
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +94,7 @@ class GbPpraAdapter(SourceAdapter):
 
     source_name = SOURCE_NAME
     base_url = BASE_URL
+    source_key = "GB_PPRA"
 
     # ------------------------------------------------------------------
     # fetching
@@ -120,12 +121,25 @@ class GbPpraAdapter(SourceAdapter):
             return listings
 
         listings = []
-        for page in range(1, MAX_LISTING_PAGES + 1):
+        no_open_pages = 0
+        k = self.adaptive_k()
+        cap = self.page_cap(MAX_LISTING_PAGES)
+        today = datetime.now(_KARACHI_TZ).date()
+        for page in range(1, cap + 1):
             html = self.get_html(f"{self.base_url}{LISTING_PATH}?page={page}")
             rows = self._parse_listing_page(html)
             if not rows:
                 break
             listings.extend(rows)
+            has_open = any(
+                deadline_is_open(
+                    _parse_date((raw.raw_data or {}).get("closing_text")), today
+                )
+                for raw in rows
+            )
+            no_open_pages = 0 if has_open else no_open_pages + 1
+            if no_open_pages >= k:
+                break
             if since is not None:
                 newest = max(
                     (self._card_published_at(row) for row in rows),

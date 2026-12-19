@@ -16,8 +16,11 @@ function toRows(items: NotificationsPageData["new_tenders"]): TableRow[] {
     deadline: opportunity.deadline,
     externalId: opportunity.external_id,
     snippet: null,
+    firstSeenAt: opportunity.first_seen_at,
   }));
 }
+
+const LAST_VISIT_KEY = "tenderscout_notifications_last_visit";
 
 const WINDOWS: { value: NotificationsWindow; label: string }[] = [
   { value: 1, label: "Last 1 day" },
@@ -38,6 +41,13 @@ export function NotificationsPage({
   onSelectTender: (id: number) => void;
 }) {
   const [windowDays, setWindowDays] = useState<NotificationsWindow>(7);
+  const [since] = useState<string | undefined>(() => {
+    try {
+      return localStorage.getItem(LAST_VISIT_KEY) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  });
   const [data, setData] = useState<NotificationsPageData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [permission, setPermission] = useState<NotificationPermission>(
@@ -48,8 +58,21 @@ export function NotificationsPage({
     const controller = new AbortController();
     setData(null);
     setError(null);
-    getNotifications(windowDays, 20, controller.signal)
-      .then(setData)
+    getNotifications(windowDays, 20, controller.signal, since)
+      .then((next) => {
+        if (controller.signal.aborted) return;
+        setData(next);
+        // Remember this visit so the next visit shows only tenders first
+        // collected since this feed was generated.
+        try {
+          localStorage.setItem(
+            LAST_VISIT_KEY,
+            next.generated_at || new Date().toISOString(),
+          );
+        } catch {
+          // storage may be unavailable in private mode; ignore.
+        }
+      })
       .catch((err: unknown) => {
         if (controller.signal.aborted) {
           return;
@@ -57,7 +80,7 @@ export function NotificationsPage({
         setError(err instanceof ApiError ? err.detail : String(err));
       });
     return () => controller.abort();
-  }, [windowDays]);
+  }, [windowDays, since]);
 
   async function handleSubscribe() {
     if (typeof Notification !== "undefined" && permission !== "granted") {
@@ -138,7 +161,7 @@ export function NotificationsPage({
         <div className="mt-6 space-y-8">
           <section>
             <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              New tenders ({data.new_total})
+              New since your last visit ({data.new_total})
             </h3>
             <div className="mt-2">
               <OpportunityTable

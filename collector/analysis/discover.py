@@ -20,7 +20,11 @@ import re
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlsplit
 
-from adapters.detail_generic import embedded_ignored, looks_like_document
+from adapters.detail_generic import (
+    DOWNLOAD_TEXT_RE,
+    embedded_ignored,
+    looks_like_document,
+)
 from bs4 import BeautifulSoup
 from http_client import RobotsDisallowedError, RobotsUnavailableError
 from models import RawListing
@@ -60,9 +64,12 @@ class Discovery:
     source_url: str
     final_url: str
     text: str
+    html: str = ""
     fields: list[tuple[str, str]] = field(default_factory=list)
     candidates: list[DocumentCandidate] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    access_status: str | None = None
+    access_reason: str | None = None
 
 
 def _clean(value: object) -> str | None:
@@ -132,6 +139,12 @@ def label_value_fields(html: str, *, cap: int = 200) -> list[tuple[str, str]]:
         if sibling is not None:
             add(text, sibling.get_text(" ", strip=True))
 
+    # PPRA EPMS and similar card layouts: span.detail-label + value sibling.
+    for label in soup.select(".detail-label"):
+        sibling = label.find_next_sibling()
+        if sibling is not None:
+            add(label.get_text(" ", strip=True), sibling.get_text(" ", strip=True))
+
     return pairs[:cap]
 
 
@@ -161,12 +174,15 @@ def _candidates(html: str, base_url: str) -> list[DocumentCandidate]:
         absolute = urljoin(base_url, href)
         if urlsplit(absolute).scheme not in ("http", "https"):
             continue
-        if not looks_like_document(absolute):
+        label = _clean(anchor.get_text(" ", strip=True))
+        if not looks_like_document(absolute) and not (
+            DOWNLOAD_TEXT_RE.search(label or "")
+            and not absolute.rstrip("/") == base_url.rstrip("/")
+        ):
             continue
         if absolute in seen:
             continue
         seen.add(absolute)
-        label = _clean(anchor.get_text(" ", strip=True))
         found.append(
             DocumentCandidate(
                 absolute,
@@ -252,6 +268,19 @@ def discover(
 
         http = (getattr(adapter, "http", None) if adapter else None) or PoliteClient()
 
+    from http_client import PoliteClient as _PoliteClient
+
+    from .fetch_docs import source_family, validate_target_url
+
+    try:
+        validate_target_url(
+            source_url,
+            source_family(source_url, getattr(adapter, "base_url", None)),
+            resolve_dns=isinstance(http, _PoliteClient),
+        )
+    except ValueError as exc:
+        raise DiscoveryError(f"unsafe source URL: {exc}") from exc
+
     try:
         response = http.get(source_url)
     except (RobotsDisallowedError, RobotsUnavailableError) as exc:
@@ -271,13 +300,22 @@ def discover(
     if adapter is not None and getattr(adapter, "supports_detail_enrichment", None):
         try:
             if adapter.supports_detail_enrichment():
-                detail = adapter.enrich_listing(
-                    RawListing(
-                        external_id=str(opportunity.get("external_id") or ""),
-                        url=source_url,
+                # Prefer an HTML-only parser: the page is already in hand,
+                # so a second fetch (through a different client, bypassing
+                # the injected test/policy client) is unnecessary and can
+                # duplicate candidates. Adapters that need their own
+                # detail URL still use enrich_listing() as before.
+                html_parser = getattr(adapter, "document_urls_from_html", None)
+                if callable(html_parser):
+                    urls = list(html_parser(html, final_url) or [])
+                else:
+                    detail = adapter.enrich_listing(
+                        RawListing(
+                            external_id=str(opportunity.get("external_id") or ""),
+                            url=source_url,
+                        )
                     )
-                )
-                urls = list(getattr(detail, "document_urls", []) or [])
+                    urls = list(getattr(detail, "document_urls", []) or [])
                 known = {candidate.url for candidate in candidates}
                 for url in urls:
                     if url in known:
@@ -292,22 +330,26 @@ def discover(
                         )
                     )
                 if urls:
-                    notes.append(
-                        f"adapter parser returned {len(urls)} document link(s)"
-                    )
+                    notes.append(f"adapter parser returned {len(urls)} document link(s)")
         except Exception as exc:  # noqa: BLE001 - parser is a bonus
             logger.warning("adapter detail parser failed: %s", exc, exc_info=True)
             notes.append(f"adapter parser failed: {type(exc).__name__}")
 
     text = html_text(html, cap=settings.max_page_chars)
-    if not text:
+    from .fetch_docs import page_gate
+
+    gate = page_gate(html)
+    if not text and gate is None:
         raise DiscoveryError("the page has no readable text")
 
     return Discovery(
         source_url=source_url,
         final_url=final_url,
         text=text,
+        html=html,
         fields=label_value_fields(html),
         candidates=candidates[: settings.max_documents * 3],
         notes=notes,
+        access_status=gate[0] if gate else None,
+        access_reason=gate[1] if gate else None,
     )

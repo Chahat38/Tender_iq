@@ -37,7 +37,8 @@ from dateutil import parser as date_parser
 from dateutil.tz import gettz
 from models import NormalizedOpportunity, RawListing
 
-from .base import FIXTURES_DIR, SourceAdapter
+from .base import FIXTURES_DIR, SourceAdapter, deadline_is_open
+from .detail_generic import extract_description, extract_document_urls
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,12 @@ LISTING_PATH = "/"
 
 #: Listing fixtures (page snapshots) read in offline mode, sorted by name.
 OFFLINE_LISTING_GLOB = "epads_listing*.html"
+
+#: Detail fixtures (one tender page per file) read in offline mode.
+OFFLINE_DETAIL_GLOB = "epads_detail*.html"
+
+#: Detail-page path (the listing's own ``url`` already points here).
+DETAIL_PATH_TEMPLATE = "/opportunities/federal/procurements/{external_id}"
 
 #: Column headers that must be present before any row is trusted.
 REQUIRED_HEADERS = (
@@ -79,6 +86,26 @@ def _clean(value: object) -> str | None:
     return text or None
 
 
+#: Bid-submission countdown timestamp embedded in EPADS detail pages.
+_BIDDING_TIMER_RE = re.compile(r"showBiddingTimer\(\s*[\"'](\d{10})[\"']")
+
+
+def _parse_bidding_timer(html: str) -> datetime | None:
+    """Read the bid-submission deadline from an EPADS detail page.
+
+    Listing rows occasionally omit the Closing On badge, but the detail
+    page always passes the closing epoch (seconds) to showBiddingTimer.
+    The epoch is absolute, so the result is expressed in Asia/Karachi.
+    """
+    match = _BIDDING_TIMER_RE.search(html or "")
+    if match is None:
+        return None
+    try:
+        return datetime.fromtimestamp(int(match.group(1)), tz=_KARACHI_TZ)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def _parse_timestamp(text: str | None) -> datetime | None:
     """Parse a listing timestamp into an Asia/Karachi datetime, or None.
 
@@ -103,9 +130,22 @@ class EpadsAdapter(SourceAdapter):
 
     source_name = SOURCE_NAME
     base_url = BASE_URL
+    source_key = "EPADS"
+    #: Jurisdiction query value; None/empty = federal root listing.
+    jurisdiction: str | None = None
+    #: Province stored for rows of this jurisdiction (None for federal).
+    province: str | None = None
 
     #: Safety cap for online pagination (15 pages at verify time).
     MAX_LISTING_PAGES = 30
+
+    def listing_url(self, page: int) -> str:
+        """Listing page URL for this jurisdiction and page number."""
+        if self.jurisdiction:
+            return (
+                f"{self.base_url}/?jurisdiction={self.jurisdiction}&page={page}"
+            )
+        return f"{self.base_url}/?page={page}"
 
     # ------------------------------------------------------------------
     # fetching
@@ -135,12 +175,32 @@ class EpadsAdapter(SourceAdapter):
             return listings
 
         listings = []
-        for page in range(1, self.MAX_LISTING_PAGES + 1):
-            html = self.get_html(f"{self.base_url}/?page={page}")
+        no_open_pages = 0
+        k = self.adaptive_k()
+        cap = self.page_cap(self.MAX_LISTING_PAGES)
+        today = datetime.now(_KARACHI_TZ).date()
+        for page in range(1, cap + 1):
+            if page == 1 and self.jurisdiction:
+                # The jurisdiction switch is session-cookie based: visit the
+                # root first, then the jurisdiction URL.
+                self.get_html(f"{self.base_url}/")
+            html = self.get_html(self.listing_url(page))
             rows = self._parse_listing_page(html)
             if not rows:
                 break
             listings.extend(rows)
+            has_open = any(
+                deadline_is_open(
+                    _parse_timestamp(
+                        (raw.raw_data or {}).get("closing_text")
+                    ),
+                    today,
+                )
+                for raw in rows
+            )
+            no_open_pages = 0 if has_open else no_open_pages + 1
+            if no_open_pages >= k:
+                break
         return listings
 
     # ------------------------------------------------------------------
@@ -158,9 +218,7 @@ class EpadsAdapter(SourceAdapter):
         table = soup.find("table")
         if table is None:
             return []
-        headers = [
-            th.get_text(" ", strip=True).lower() for th in table.select("thead th")
-        ]
+        headers = [th.get_text(" ", strip=True).lower() for th in table.select("thead th")]
         missing = [h for h in REQUIRED_HEADERS if h not in headers]
         if missing:
             raise ValueError(
@@ -269,12 +327,75 @@ class EpadsAdapter(SourceAdapter):
             published_at=_parse_timestamp(data.get("published_text")),
             deadline=_parse_timestamp(data.get("closing_text")),
             location=None,
-            province=None,  # federal jurisdiction, not a province
+            province=self.province,
             category=None,
             procurement_type=data.get("procurement_type"),
             document_urls=[],
         )
 
     def extract_documents(self, raw: RawListing) -> list[str]:
-        """No document links on the EPADS listing itself."""
+        """Document links on the listing page (none - links live on detail)."""
         return []
+
+    # ------------------------------------------------------------------
+    # detail enrichment (Stage 2 worker reads documents from here)
+    # ------------------------------------------------------------------
+
+    def fetch_opportunity(self, ref: str) -> RawListing:
+        """Fetch one EPADS detail page by its numeric external id.
+
+        Offline mode looks for ``epads_detail*.html`` fixtures containing
+        the id in a canonical link, mirroring the PPRA detail-fixture
+        convention. Online mode fetches the detail URL politely.
+        """
+        external_id = str(ref)
+        if not external_id.isdigit():
+            raise ValueError(f"invalid EPADS external id: {ref!r}")
+        url = urljoin(self.base_url, DETAIL_PATH_TEMPLATE.format(external_id=external_id))
+        if self.offline:
+            for path in sorted(FIXTURES_DIR.glob(OFFLINE_DETAIL_GLOB)):
+                html = path.read_text(encoding="utf-8")
+                if f"/{external_id}" in html:
+                    return RawListing(external_id=external_id, url=url, raw_html=html)
+            raise FileNotFoundError(
+                f"No detail fixture for EPADS tender {external_id!r}; "
+                f"save one matching {OFFLINE_DETAIL_GLOB} first."
+            )
+        return RawListing(external_id=external_id, url=url, raw_html=self.get_html(url))
+
+    def document_urls_from_html(self, html: str, source_url: str) -> list[str]:
+        """Parse document links from an already-fetched detail page.
+
+        The analysis pipeline calls this with the page it already read,
+        avoiding a second network request (and a second PoliteClient).
+        """
+        return extract_document_urls(html, source_url)
+
+    def normalize_detail(self, raw: RawListing) -> NormalizedOpportunity:
+        """Read the tender's own detail page: description, deadline + documents.
+
+        Identity and title come from the listing via
+        :meth:`~base.SourceAdapter.merge_listing_with_detail`; only fields
+        the detail page actually states are filled. The deadline comes from
+        the embedded bidding timer, which also covers listing rows whose
+        Closing On badge is missing. Documents use the shared extractor,
+        which recognises both file links and EPADS' ``pa.epads.gov.pk``
+        iframe viewer (the same helper the generic detail reader uses).
+        """
+        html = raw.raw_html or ""
+        return NormalizedOpportunity(
+            external_id=raw.external_id,
+            reference_number=None,
+            title=None,
+            organization=None,
+            description=extract_description(html),
+            source_url=raw.url,
+            source_name=self.source_name,
+            published_at=None,
+            deadline=_parse_bidding_timer(html),
+            location=None,
+            province=None,
+            category=None,
+            procurement_type=None,
+            document_urls=extract_document_urls(html, raw.url),
+        )

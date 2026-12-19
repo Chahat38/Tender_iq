@@ -249,9 +249,10 @@ class TestKeywordScope:
         hits = index.search("SSGC 12345")
         assert hits[0].external_id == "2"
 
-    def test_buyer_keyword_returns_nothing(self, storage, index, source_id) -> None:
+    def test_organization_keyword_matches(self, storage, index, source_id) -> None:
         add(storage, source_id, "1", organization="Punjab Information Technology Board")
-        assert index.search("Punjab") == []
+        hits = index.search("Punjab")
+        assert [hit.external_id for hit in hits] == ["1"]
 
 
 class TestStatusAndBuyer:
@@ -259,7 +260,8 @@ class TestStatusAndBuyer:
         add(storage, source_id, "1", deadline=NOW + timedelta(days=10))
         add(storage, source_id, "2", deadline=NOW - timedelta(days=1))
         assert storage.count_opportunities(status="open") == 1
-        assert storage.count_opportunities(status="closed") == 1
+        # Old ?status=closed links stay safe: expired rows are never shown.
+        assert storage.count_opportunities(status="closed") == 0
         assert storage.count_opportunities(status="closing") == 0
 
     def test_default_sort_is_closing_first(self, storage, source_id) -> None:

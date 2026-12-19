@@ -11,7 +11,6 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import type {
-  AiAnalysis,
   NotificationsPage as NotificationsData,
   Opportunity,
   OpportunityDetail,
@@ -35,16 +34,16 @@ vi.mock("./api", () => ({
     error instanceof Error && error.name === "AbortError",
   listOpportunities: vi.fn(),
   listSources: vi.fn(),
-  listLocations: vi.fn(),
   listCoverage: vi.fn(),
   getFacets: vi.fn(),
   getOpportunity: vi.fn(),
   getDuplicates: vi.fn(),
   getNotifications: vi.fn(),
   searchOpportunities: vi.fn(),
-  aiAnalyze: vi.fn(),
-  aiDedup: vi.fn(),
-  aiGenerateRfp: vi.fn(),
+  documentFileUrl: (id: number) => `/api/documents/${id}/file`,
+  startTenderFetch: vi.fn(),
+  fetchTenderDocument: vi.fn(),
+  finishTenderFetch: vi.fn(),
   startTenderAnalysis: vi.fn(),
   getTenderAnalysis: vi.fn(),
   askTenderQuestion: vi.fn(),
@@ -53,15 +52,17 @@ vi.mock("./api", () => ({
 import * as api from "./api";
 const mockedList = vi.mocked(api.listOpportunities);
 const mockedListSources = vi.mocked(api.listSources);
-const mockedListLocations = vi.mocked(api.listLocations);
 const mockedListCoverage = vi.mocked(api.listCoverage);
 const mockedFacets = vi.mocked(api.getFacets);
 const mockedSearch = vi.mocked(api.searchOpportunities);
 const mockedGet = vi.mocked(api.getOpportunity);
 const mockedGetDuplicates = vi.mocked(api.getDuplicates);
 const mockedNotifications = vi.mocked(api.getNotifications);
-const mockedAnalyze = vi.mocked(api.aiAnalyze);
 const mockedGetTenderAnalysis = vi.mocked(api.getTenderAnalysis);
+const mockedStartFetch = vi.mocked(api.startTenderFetch);
+const mockedFetchDocument = vi.mocked(api.fetchTenderDocument);
+const mockedFinishFetch = vi.mocked(api.finishTenderFetch);
+const mockedAsk = vi.mocked(api.askTenderQuestion);
 
 // RTL cannot auto-register cleanup when vitest globals are off.
 afterEach(() => {
@@ -175,22 +176,6 @@ const notifications: NotificationsData = {
   closing_total: 1,
 };
 
-const analysis: AiAnalysis = {
-  opportunity_id: 2,
-  llm_available: false,
-  provider: "deterministic",
-  model: null,
-  prompt_version: "p2",
-  category: "goods",
-  subcategory: null,
-  keywords: ["laboratory", "equipment"],
-  procurement_type: "goods",
-  requirements: ["Valid NTN certificate"],
-  date_conflicts: [],
-  summary: "Supply of laboratory equipment for district hospital.",
-  fit_hints: ["Renewable energy suppliers likely relevant"],
-  red_flags: ["Short submission window"],
-};
 
 const defaultBrowseParams = {
   limit: 20,
@@ -202,21 +187,16 @@ const defaultBrowseParams = {
   sector: undefined,
   department: undefined,
   procurementType: undefined,
-  buyer: undefined,
-  status: undefined,
-  exclude: undefined,
   sort: "closing" as const,
   includeDuplicates: undefined,
-  deadlineFrom: undefined,
-  deadlineTo: undefined,
 };
 
 beforeEach(() => {
   window.location.hash = "";
   vi.resetAllMocks();
   mockedList.mockResolvedValue(page);
+  localStorage.clear();
   mockedListSources.mockResolvedValue(sources);
-  mockedListLocations.mockResolvedValue(["Karachi", "Lahore"]);
   mockedListCoverage.mockResolvedValue([]);
   mockedFacets.mockResolvedValue({
     provinces: ["Punjab", "Sindh"],
@@ -230,7 +210,6 @@ beforeEach(() => {
   mockedSearch.mockResolvedValue(searchPage);
   mockedGetDuplicates.mockResolvedValue([]);
   mockedNotifications.mockResolvedValue(notifications);
-  mockedAnalyze.mockResolvedValue(analysis);
   mockedGetTenderAnalysis.mockResolvedValue({
     opportunity_id: 2,
     status: "not_started",
@@ -240,6 +219,87 @@ beforeEach(() => {
     fields: {},
     notes: [],
     documents: [],
+  });
+  mockedStartFetch.mockResolvedValue({
+    run_id: "run-1",
+    cached: false,
+    candidates: [
+      { index: 0, url: "https://epms.ppra.gov.pk/pdf?file=tender.pdf", label: "tender.pdf" },
+    ],
+    details: [
+      {
+        label: "Bid Security",
+        value: "PKR 100,000",
+        source_url: "https://epms.ppra.gov.pk/public/tenders/tender-details/TS0000015263E",
+        fetched_at: "2026-12-18T10:00:00+00:00",
+      },
+    ],
+    documents: [],
+    last_fetched_at: null,
+    access_status: null,
+    access_reason: null,
+  });
+  mockedFetchDocument.mockResolvedValue({
+    run_id: "run-1",
+    candidate_index: 0,
+    status: "ok",
+    status_label: "ok",
+    status_reason: null,
+    mime_type: "application/pdf",
+    byte_size: 2048,
+    content_hash: "abcdef1234567890",
+    page_count: 3,
+    extraction_method: "text",
+    extraction_status: "ok",
+    warnings: [],
+    duplicate_of: null,
+    document_id: 1,
+    total_candidates: 1,
+  });
+  mockedFinishFetch.mockResolvedValue({
+    run_id: "run-1",
+    status: "ready",
+    details: [
+      {
+        label: "Bid Security",
+        value: "PKR 100,000",
+        source_url: "https://epms.ppra.gov.pk/public/tenders/tender-details/TS0000015263E",
+        fetched_at: "2026-12-18T10:00:00+00:00",
+      },
+    ],
+    documents: [
+      {
+        id: 1,
+        url: "https://epms.ppra.gov.pk/pdf?file=tender.pdf",
+        filename: "tender.pdf",
+        mime_type: "application/pdf",
+        byte_size: 2048,
+        content_hash: "abcdef1234567890",
+        page_count: 3,
+        extraction_method: "text",
+        extraction_status: "ok",
+        access_status: "ok",
+        stored: true,
+        warnings: ["Page 2 had no text"],
+      },
+    ],
+    last_fetched_at: "2026-12-18T10:00:00+00:00",
+    access_status: null,
+    access_reason: null,
+  });
+  mockedAsk.mockResolvedValue({
+    answer: "The bid security is PKR 100,000.",
+    citations: [
+      {
+        document: "tender.pdf",
+        page: 1,
+        source_url: "https://epms.ppra.gov.pk/pdf?file=tender.pdf",
+        document_id: 1,
+        quote: "Bid Security: PKR 100,000",
+        verified: true,
+      },
+    ],
+    retrieved: [],
   });
 });
 
@@ -500,6 +560,15 @@ describe("App browse mode", () => {
         source_kind: "corporate",
       },
     ]);
+    mockedFacets.mockResolvedValue({
+      provinces: [],
+      locations: [],
+      categories: [],
+      sectors: [],
+      departments: [],
+      procurement_types: [],
+      source_ids: [1, 7],
+    });
     render(<App />);
     await screen.findByText(
       "Re-tender for Maintenance Store Items SZHL FY 2026-27",
@@ -534,6 +603,15 @@ describe("App browse mode", () => {
         source_kind: "corporate",
       },
     ]);
+    mockedFacets.mockResolvedValue({
+      provinces: [],
+      locations: [],
+      categories: [],
+      sectors: [],
+      departments: [],
+      procurement_types: [],
+      source_ids: [1, 7],
+    });
     render(<App />);
     await screen.findByText(
       "Re-tender for Maintenance Store Items SZHL FY 2026-27",
@@ -576,8 +654,7 @@ describe("App browse mode", () => {
     );
   });
 
-  it("lists every city and keeps the city field editable", async () => {
-    mockedListLocations.mockResolvedValue(["Karachi", "Lahore", "Quetta"]);
+  it("offers only cities from /facets with their counts", async () => {
     mockedFacets.mockResolvedValue({
       provinces: ["Sindh"],
       locations: ["Karachi"],
@@ -586,26 +663,31 @@ describe("App browse mode", () => {
       departments: [],
       procurement_types: [],
       source_ids: [1],
+      counts: { locations: { Karachi: 24 } },
     });
     render(<App />);
     await screen.findByText(
       "Re-tender for Maintenance Store Items SZHL FY 2026-27",
     );
 
-    // The province filter is gone; the city filter stays.
+    // The province filter is gone; the city filter stays and is facet-driven.
     expect(
       screen.queryByLabelText("Filter by province"),
     ).not.toBeInTheDocument();
 
-    fireEvent.focus(screen.getByLabelText("Filter by city"));
+    const cityInput = screen.getByRole("combobox", { name: "Filter by city" });
+    fireEvent.focus(cityInput);
     expect(
-      await screen.findByRole("option", { name: "Quetta" }),
+      await screen.findByRole("option", { name: "Karachi (24)" }),
     ).toBeInTheDocument();
+    // A city with zero matching tenders is never offered.
+    expect(
+      screen.queryByRole("option", { name: /Quetta/ }),
+    ).not.toBeInTheDocument();
 
     // manual typing keeps the city value editable
-    const cityInput = screen.getByRole("combobox", { name: "Filter by city" });
-    fireEvent.change(cityInput, { target: { value: "Que" } });
-    expect(cityInput).toHaveValue("Que");
+    fireEvent.change(cityInput, { target: { value: "Kar" } });
+    expect(cityInput).toHaveValue("Kar");
   });
 
   it("pages through results with Next", async () => {
@@ -626,30 +708,22 @@ describe("App browse mode", () => {
 });
 
 describe("App filter details", () => {
-  it("adds an exclude word as a chip and sends it to the API", async () => {
+  it("keeps only the requested filters in the bar", async () => {
     render(<App />);
     await screen.findByText(
       "Re-tender for Maintenance Store Items SZHL FY 2026-27",
     );
-    const input = screen.getByLabelText("Words to exclude");
-    fireEvent.change(input, { target: { value: "tyres" } });
-    fireEvent.keyDown(input, { key: "Enter" });
-    expect(
-      await screen.findByLabelText("Remove exclude word tyres"),
-    ).toBeInTheDocument();
-    await waitFor(() =>
-      expect(mockedList).toHaveBeenLastCalledWith(
-        { ...defaultBrowseParams, exclude: ["tyres"] },
-        expect.anything(),
-      ),
-    );
-    fireEvent.click(screen.getByLabelText("Remove exclude word tyres"));
-    await waitFor(() =>
-      expect(mockedList).toHaveBeenLastCalledWith(
-        defaultBrowseParams,
-        expect.anything(),
-      ),
-    );
+    expect(screen.queryByLabelText("Filter by buyer")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Filter by status")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Words to exclude")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Deadline from")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Deadline to")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Filter by sources")).toBeInTheDocument();
+    expect(screen.getByLabelText("Filter by city")).toBeInTheDocument();
+    expect(screen.getByLabelText("Filter by industry")).toBeInTheDocument();
+    expect(screen.getByLabelText("Filter by category")).toBeInTheDocument();
+    expect(screen.getByLabelText("Filter by department")).toBeInTheDocument();
+    expect(screen.getByLabelText("Filter by procurement type")).toBeInTheDocument();
   });
 
   it("keeps the active filters in the URL (shareable view)", async () => {
@@ -808,7 +882,64 @@ describe("App detail view", () => {
     expect(await screen.findByText("Showing 1–2 of 2")).toBeInTheDocument();
   });
 
-  it("runs AI analysis from the detail page", async () => {
+  it("fetches tender details and documents in stages", async () => {
+    mockedGet
+      .mockResolvedValueOnce(detail)
+      .mockResolvedValue({
+        ...detail,
+        fetched_details: [
+          {
+            label: "Bid Security",
+            value: "PKR 100,000",
+            source_url:
+              "https://epms.ppra.gov.pk/public/tenders/tender-details/TS0000015263E",
+            fetched_at: "2026-12-18T10:00:00+00:00",
+          },
+        ],
+        documents: [
+          {
+            id: 1,
+            url: "https://epms.ppra.gov.pk/pdf?file=tender.pdf",
+            filename: "tender.pdf",
+            mime_type: "application/pdf",
+            byte_size: 2048,
+            content_hash: "abcdef1234567890",
+            page_count: 3,
+            extraction_method: "text",
+            extraction_status: "ok",
+            access_status: "ok",
+            stored: true,
+            warnings: ["Page 2 had no text"],
+          },
+        ],
+      });
+    render(<App />);
+    fireEvent.click(
+      await screen.findByText(
+        "Supply of laboratory equipment for district hospital",
+      ),
+    );
+    expect(
+      screen.queryByRole("button", { name: "Analyze this tender" }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Fetch documents & details",
+      }),
+    );
+    expect(
+      await screen.findByText("Details found on the tender page"),
+    ).toBeInTheDocument();
+    expect(await screen.findByText("PKR 100,000")).toBeInTheDocument();
+    expect(await screen.findByText("tender.pdf")).toBeInTheDocument();
+    expect(screen.getByText(/Page 2 had no text/)).toBeInTheDocument();
+    expect(screen.getByText("Fetch complete")).toBeInTheDocument();
+    expect(mockedStartFetch).toHaveBeenCalledWith(2, false);
+    expect(mockedFetchDocument).toHaveBeenCalledWith(2, "run-1", 0);
+    expect(mockedFinishFetch).toHaveBeenCalledWith(2, "run-1");
+  });
+
+  it("asks the tender chatbot from a quick button and links citations", async () => {
     mockedGet.mockResolvedValue(detail);
     render(<App />);
     fireEvent.click(
@@ -817,14 +948,36 @@ describe("App detail view", () => {
       ),
     );
     fireEvent.click(
-      await screen.findByRole("button", { name: "Analyze this tender" }),
+      await screen.findByRole("button", { name: "Bid security" }),
     );
     expect(
-      await screen.findByText(
-        "Supply of laboratory equipment for district hospital.",
-      ),
+      await screen.findByText("The bid security is PKR 100,000."),
     ).toBeInTheDocument();
-    expect(mockedAnalyze).toHaveBeenCalledWith(2);
+    expect(mockedAsk).toHaveBeenCalledWith(2, "What is the bid security?");
+    expect(
+      screen.getByRole("link", { name: /stored file/ }),
+    ).toHaveAttribute("href", "/api/documents/1/file");
+  });
+
+  it("shows the disabled message when analysis is off", async () => {
+    mockedGet.mockResolvedValue(detail);
+    mockedGetTenderAnalysis.mockRejectedValue(
+      new api.ApiError(404, "Not Found"),
+    );
+    render(<App />);
+    fireEvent.click(
+      await screen.findByText(
+        "Supply of laboratory equipment for district hospital",
+      ),
+    );
+    expect(
+      await screen.findByText("Analysis is not enabled on this server"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: "Fetch documents & details",
+      }),
+    ).not.toBeInTheDocument();
   });
 
   it("shows an error banner when the API fails", async () => {
@@ -846,9 +999,202 @@ describe("App notifications page", () => {
     expect(
       await screen.findByText("Installation of solar panels at district court"),
     ).toBeInTheDocument();
-    expect(mockedNotifications).toHaveBeenCalledWith(7, 20, expect.anything());
+    expect(mockedNotifications).toHaveBeenCalledWith(
+      7,
+      20,
+      expect.anything(),
+      undefined,
+    );
   });
 });
+describe("Strict facets, stale selections, chips and empty state", () => {
+  it("re-validates selected values against new facets and clears invalid ones with a notice", async () => {
+    window.location.hash = "#/tenders?city=Lahore";
+    mockedFacets.mockResolvedValue({
+      provinces: [],
+      locations: ["Karachi"],
+      categories: [],
+      sectors: [],
+      departments: [],
+      procurement_types: [],
+      source_ids: [1],
+      counts: { locations: { Karachi: 2 } },
+    });
+    render(<App />);
+    expect(
+      await screen.findByText("City 'Lahore' cleared: no matching tenders"),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(mockedList).toHaveBeenLastCalledWith(
+        expect.objectContaining({ location: undefined }),
+        expect.anything(),
+      ),
+    );
+  });
+
+  it("shows option counts and hides zero-result options", async () => {
+    mockedFacets.mockResolvedValue({
+      provinces: [],
+      locations: ["Lahore"],
+      categories: ["it equipment"],
+      sectors: ["it & telecom"],
+      departments: ["information technology"],
+      procurement_types: ["goods"],
+      source_ids: [1],
+      counts: {
+        locations: { Lahore: 24 },
+        sectors: { "it & telecom": 5 },
+        categories: { "it equipment": 4 },
+        departments: { "information technology": 5 },
+        procurement_types: { goods: 7 },
+        source_ids: { "1": 24 },
+      },
+    });
+    render(<App />);
+    await screen.findByText(
+      "Re-tender for Maintenance Store Items SZHL FY 2026-27",
+    );
+    expect(
+      await screen.findByRole("option", { name: "IT & Telecom (5)" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: "goods (7)" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: /Quetta/ }),
+    ).not.toBeInTheDocument();
+    const city = screen.getByRole("combobox", { name: "Filter by city" });
+    fireEvent.focus(city);
+    expect(
+      await screen.findByRole("option", { name: "Lahore (24)" }),
+    ).toBeInTheDocument();
+  });
+
+  it("shows active-filter chips, an empty state and removes a filter", async () => {
+    window.location.hash = "#/tenders?city=Lahore";
+    mockedFacets.mockResolvedValue({
+      provinces: [],
+      locations: ["Lahore"],
+      categories: [],
+      sectors: ["it & telecom"],
+      departments: [],
+      procurement_types: [],
+      source_ids: [1],
+      counts: { locations: { Lahore: 24 }, sectors: { "it & telecom": 3 } },
+    });
+    mockedList.mockResolvedValue({ total: 0, limit: 20, offset: 0, opportunities: [] });
+    render(<App />);
+    expect(await screen.findByText("No tenders match")).toBeInTheDocument();
+    expect(screen.getAllByText(/City: Lahore/).length).toBeGreaterThan(0);
+    expect(
+      screen.getAllByRole("button", { name: "Remove City: Lahore" }).length,
+    ).toBeGreaterThan(0);
+    fireEvent.click(
+      screen.getAllByRole("button", { name: "Remove City: Lahore" })[0],
+    );
+    await waitFor(() =>
+      expect(mockedList).toHaveBeenLastCalledWith(
+        expect.objectContaining({ location: undefined }),
+        expect.anything(),
+      ),
+    );
+    expect(screen.getByRole("button", { name: "Clear all" })).toBeInTheDocument();
+  });
+
+  it("shows 'Try fewer words' for a zero-result keyword search", async () => {
+    mockedSearch.mockResolvedValue({
+      query: "xyzzy",
+      total: 0,
+      limit: 20,
+      offset: 0,
+      results: [],
+    });
+    render(<App />);
+    await screen.findByText(
+      "Re-tender for Maintenance Store Items SZHL FY 2026-27",
+    );
+    fireEvent.change(screen.getByLabelText("Search tenders"), {
+      target: { value: "xyzzy" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(await screen.findByText("No tenders match")).toBeInTheDocument();
+    expect(screen.getByText(/Try fewer words/)).toBeInTheDocument();
+  });
+
+  it("highlights matched words in snippets and marks tenders new for 24 hours", async () => {
+    mockedList.mockResolvedValue({
+      total: 1,
+      limit: 20,
+      offset: 0,
+      opportunities: [
+        makeOpportunity({
+          id: 9,
+          title: "Fresh laptop supply",
+          first_seen_at: new Date().toISOString(),
+        }),
+      ],
+    });
+    render(<App />);
+    expect(await screen.findByText("Fresh laptop supply")).toBeInTheDocument();
+    expect(screen.getByText("New")).toBeInTheDocument();
+
+    mockedSearch.mockResolvedValue({
+      query: "medical",
+      total: 1,
+      limit: 20,
+      offset: 0,
+      results: [
+        {
+          ...searchPage.results[0],
+          snippet: "supply of [medical] equipment",
+        },
+      ],
+    });
+    fireEvent.change(screen.getByLabelText("Search tenders"), {
+      target: { value: "medical" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(await screen.findByText("medical")).toBeInTheDocument();
+  });
+
+  it("an aborted request never hides the loading state of the newer request", async () => {
+    let resolveList!: (value: OpportunityPage) => void;
+    let resolveSearch!: (value: SearchPage) => void;
+    mockedList.mockImplementationOnce(
+      () =>
+        new Promise<OpportunityPage>((resolve) => {
+          resolveList = resolve;
+        }),
+    );
+    mockedSearch.mockImplementationOnce(
+      () =>
+        new Promise<SearchPage>((resolve) => {
+          resolveSearch = resolve;
+        }),
+    );
+    render(<App />);
+    expect(screen.getByText("Loading…")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Search tenders"), {
+      target: { value: "medical" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    await waitFor(() => expect(mockedSearch).toHaveBeenCalled());
+    // Resolve the aborted browse request: the newer search request is
+    // still pending, so the spinner must stay visible.
+    resolveList(page);
+    await waitFor(() => expect(mockedSearch).toHaveBeenCalled());
+    expect(screen.getByText("Loading…")).toBeInTheDocument();
+    resolveSearch({
+      query: "medical",
+      total: 1,
+      limit: 20,
+      offset: 0,
+      results: [{ ...searchPage.results[0], title: "Medical result row" }],
+    });
+    expect(await screen.findByText("Medical result row")).toBeInTheDocument();
+  });
+});
+
 describe("App list rows show the source link and document links", () => {
   it("shows both the tender page and one link per document", async () => {
     mockedList.mockResolvedValue({

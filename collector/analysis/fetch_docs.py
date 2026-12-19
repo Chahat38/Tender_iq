@@ -20,12 +20,19 @@ text and stores the text, never the file.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import socket
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urlsplit
 
 from documents import guess_mime
-from http_client import RobotsDisallowedError, RobotsUnavailableError
+from http_client import (
+    PoliteClient,
+    RobotsDisallowedError,
+    RobotsUnavailableError,
+)
 
 from .config import AnalysisSettings
 from .discover import DocumentCandidate
@@ -36,10 +43,38 @@ logger = logging.getLogger(__name__)
 STATUS_OK = "ok"
 STATUS_BLOCKED = "blocked by robots"
 STATUS_LOGIN = "login required"
+STATUS_CAPTCHA = "captcha gated"
 STATUS_TOO_LARGE = "too large"
 STATUS_TIMEOUT = "timeout"
 STATUS_UNSUPPORTED = "unsupported"
 STATUS_ERROR = "error"
+
+#: Database / API form of each human status.
+_STATUS_SLUGS = {
+    STATUS_OK: "ok",
+    STATUS_BLOCKED: "blocked_robots",
+    STATUS_LOGIN: "login_required",
+    STATUS_CAPTCHA: "captcha_gated",
+    STATUS_TOO_LARGE: "too_large",
+    STATUS_TIMEOUT: "timeout",
+    STATUS_UNSUPPORTED: "unsupported",
+    STATUS_ERROR: "error",
+}
+_STATUS_LABELS = {slug: label for label, slug in _STATUS_SLUGS.items()}
+
+
+def status_slug(status: str | None) -> str:
+    """Normalise a status string to its stored slug."""
+    value = (status or "").strip()
+    if value in _STATUS_SLUGS:
+        return _STATUS_SLUGS[value]
+    return value or "error"
+
+
+def status_label(slug: str | None) -> str:
+    """Human text for a stored status slug (or the value itself)."""
+    value = (slug or "").strip()
+    return _STATUS_LABELS.get(value, value or "error")
 
 SUPPORTED_MIME_PREFIXES = (
     "application/pdf",
@@ -72,6 +107,64 @@ def _host(url: str) -> str:
     return (urlsplit(url).hostname or "").lower()
 
 
+def _is_real_http_client(client: Any) -> bool:
+    """DNS checks apply to real network clients, not offline test doubles."""
+    return isinstance(client, PoliteClient)
+
+
+def validate_target_url(
+    url: str,
+    allowed_hosts: set[str],
+    *,
+    resolve_dns: bool = False,
+    resolver: Any = None,
+) -> None:
+    """Reject unsafe schemes, embedded credentials and private targets.
+
+    Raises ``ValueError`` with a short, user-safe reason. When
+    ``resolve_dns`` is true every resolved address must be global; this is
+    enabled for real :class:`PoliteClient` traffic and skipped for injected
+    offline clients so unit tests stay deterministic.
+    """
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        raise ValueError("only http and https URLs are allowed")
+    if parts.username or parts.password:
+        raise ValueError("credentials in URLs are not allowed")
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        raise ValueError("the URL has no host")
+    if not host_allowed(url, allowed_hosts):
+        raise ValueError("outside the tender's source family")
+    if host in {"localhost", "localhost.localdomain", "metadata.google.internal"}:
+        raise ValueError("internal host names are not allowed")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if address is not None and not address.is_global:
+        raise ValueError("private or reserved IP addresses are not allowed")
+    if not resolve_dns:
+        return
+    lookup = resolver or socket.getaddrinfo
+    try:
+        records = lookup(host, None, socket.AF_UNSPEC)
+    except OSError as exc:
+        raise ValueError("the document host could not be resolved") from exc
+    if not records:
+        raise ValueError("the document host could not be resolved")
+    for record in records:
+        raw = record[4][0] if len(record) > 4 and record[4] else None
+        if not raw:
+            continue
+        try:
+            resolved = ipaddress.ip_address(str(raw))
+        except ValueError:
+            continue
+        if not resolved.is_global:
+            raise ValueError("the document host resolves to a private address")
+
+
 def source_family(source_url: str, adapter_base_url: str | None) -> set[str]:
     """Hosts of the tender's own source site (exact hosts to anchor on)."""
     hosts = {_host(source_url)}
@@ -100,8 +193,61 @@ def host_allowed(url: str, allowed_hosts: set[str]) -> bool:
 
 
 def _looks_like_login(body: bytes) -> bool:
-    sample = body[:4000].lower()
-    return b'type="password"' in sample or b"type=password" in sample
+    sample = body[:12000].lower()
+    return any(
+        marker in sample
+        for marker in (b'type="password"', b"type='password'", b"type=password")
+    )
+
+
+def _looks_like_captcha(body: bytes) -> bool:
+    sample = body[:12000].lower()
+    return any(
+        marker in sample
+        for marker in (
+            b"g-recaptcha",
+            b"h-captcha",
+            b"hcaptcha",
+            b"cf-turnstile",
+            b"captcha",
+            b"i'm not a robot",
+            b"verify you are human",
+        )
+    )
+
+
+def page_gate(html: str) -> tuple[str, str] | None:
+    """Return (status slug, reason) when a page is a login/captcha wall.
+
+    A normal tender page can carry a hidden login modal; only a page with
+    almost no readable content is treated as gated. Nothing is bypassed.
+    """
+    from bs4 import BeautifulSoup
+
+    body = html or ""
+    soup = BeautifulSoup(body, "lxml")
+    for tag in soup(["script", "style", "noscript", "nav", "footer", "header"]):
+        tag.decompose()
+    visible = " ".join(soup.get_text(" ", strip=True).split())
+    encoded = body.encode("utf-8", errors="ignore")
+    login = _looks_like_login(encoded)
+    captcha = _looks_like_captcha(encoded)
+    if len(visible) > 220:
+        # Lots of tender content is present; a login form in a modal does
+        # not gate the page.
+        if not (login and len(visible) < 400):
+            return None
+    if captcha:
+        return (
+            "captcha_gated",
+            "The source page shows a captcha challenge. Open it in a browser.",
+        )
+    if login:
+        return (
+            "login_required",
+            "The source page requires a login. Open it in a browser.",
+        )
+    return None
 
 
 def _is_supported(mime_type: str) -> bool:
@@ -119,12 +265,14 @@ def fetch_candidate(
     settings = settings or AnalysisSettings.from_env()
     url = candidate.url
 
-    if not host_allowed(url, allowed_hosts):
-        return FetchResult(
-            candidate,
-            STATUS_ERROR,
-            "host is outside the tender's source family",
+    try:
+        validate_target_url(
+            url,
+            allowed_hosts,
+            resolve_dns=_is_real_http_client(client),
         )
+    except ValueError as exc:
+        return FetchResult(candidate, STATUS_ERROR, str(exc))
 
     current = url
     redirects = 0
@@ -170,6 +318,19 @@ def fetch_candidate(
                     candidate,
                     STATUS_ERROR,
                     "redirect leaves the tender's source family",
+                    final_url=target,
+                )
+            try:
+                validate_target_url(
+                    target,
+                    allowed_hosts,
+                    resolve_dns=_is_real_http_client(client),
+                )
+            except ValueError as exc:
+                return FetchResult(
+                    candidate,
+                    STATUS_ERROR,
+                    f"redirect refused: {exc}",
                     final_url=target,
                 )
             current = target
@@ -234,6 +395,15 @@ def fetch_candidate(
             candidate,
             STATUS_LOGIN,
             "the response is a login page",
+            final_url=final_url,
+            mime_type=mime_type,
+            byte_size=len(body),
+        )
+    if mime_type.startswith(("text/html", "application/xhtml")) and _looks_like_captcha(body):
+        return FetchResult(
+            candidate,
+            STATUS_CAPTCHA,
+            "the response is a captcha challenge",
             final_url=final_url,
             mime_type=mime_type,
             byte_size=len(body),

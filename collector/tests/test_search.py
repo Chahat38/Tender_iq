@@ -139,14 +139,17 @@ class TestIndexSync:
 
 class TestQueryTranslation:
     def test_tokens_are_quoted_and_anded(self) -> None:
-        assert _fts_query_from("medical equipment") == '"medical" "equipment"*'
+        assert _fts_query_from("medical equipment") == '"medical"* "equipment"*'
 
     def test_syntax_characters_are_stripped(self) -> None:
-        assert _fts_query_from('medi"; DROP * (NEAR)') == '"medi" "drop" "near"*'
+        assert _fts_query_from('medi"; DROP * (NEAR)') == '"medi"* "drop"* "near"*'
 
     def test_reserved_words_are_quoted_away(self) -> None:
         # 'OR' must be a search term, never an FTS5 operator.
-        assert _fts_query_from('") OR (x') == '"or" "x"*'
+        assert (
+            _fts_query_from('") OR (x')
+            == '{title category}:"or" {title category}:"x"'
+        )
 
     def test_punctuation_only_query_has_no_tokens(self) -> None:
         assert _fts_query_from('") * ( -') is None
@@ -158,9 +161,13 @@ class TestQueryTranslation:
         query = _fts_query_from(" ".join(f"w{i}" for i in range(50)))
         assert query.count('"') == 24  # 12 tokens, two quotes each
 
+    def test_short_tokens_are_whole_words_in_title_or_category(self) -> None:
+        assert _fts_query_from("IT") == '{title category}:"it"'
+        assert _fts_query_from("IT services") == '{title category}:"it" "services"*'
+
 
 class TestSearch:
-    def test_matches_title_and_description_never_the_buyer(
+    def test_matches_title_description_and_organization(
         self, index, storage, source_id
     ) -> None:
         upsert(storage, source_id)
@@ -172,9 +179,9 @@ class TestSearch:
             description="LED upgrades across the district.",
             external_id="124",
         )
-        # "Punjab" appears only in the buyer name of row 123 (the Punjab
-        # Information Technology Board), so the keyword box must not find it.
-        assert index.search("punjab") == []
+        # Organization is part of the searched text (contract requirement).
+        assert [r.external_id for r in index.search("punjab")] == ["123"]
+        assert [r.external_id for r in index.search("government")] == ["124"]
         by_desc = index.search("ventilators")
         assert [r.external_id for r in by_desc] == ["123"]
 
@@ -192,11 +199,31 @@ class TestSearch:
         hits = index.search("ventil")
         assert [r.external_id for r in hits] == ["123"]
 
-    def test_prefix_does_not_apply_to_earlier_words(
+    def test_short_query_matches_whole_word_only(
         self, index, storage, source_id
     ) -> None:
+        upsert(
+            storage,
+            source_id,
+            title="Supply of Fresh Fish Items",
+            description="Delivered in two lots.",
+            external_id="bad",
+        )
+        upsert(
+            storage,
+            source_id,
+            title="Hiring of IT Services",
+            description="Agency support for the department.",
+            external_id="good",
+        )
+        hits = index.search("IT")
+        assert [r.external_id for r in hits] == ["good"]
+
+    def test_prefix_stems_apply_to_every_word(self, index, storage, source_id) -> None:
         upsert(storage, source_id)
-        assert index.search("med equip") == []  # "med" alone must not match
+        hits = index.search("med equip")
+        assert [r.external_id for r in hits] == ["123"]
+        assert index.search("med xyz") == []
 
     def test_limit_and_offset_page_results(self, index, storage, source_id) -> None:
         for i in range(5):

@@ -1,9 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
   getFacets,
   isAbortError,
-  listLocations,
   listOpportunities,
   listSources,
   searchOpportunities,
@@ -16,6 +15,7 @@ import { Pagination } from "./components/Pagination";
 import { SearchBar } from "./components/SearchBar";
 import { FilterBar, type FilterValues } from "./components/FilterBar";
 import {
+  EMPTY_FILTERS,
   filtersAreDefault,
   filtersFromQuery,
   filtersToQuery,
@@ -88,6 +88,7 @@ function toRow(opportunity: Opportunity): TableRow {
     sourceUrl: opportunity.source_url,
     documents: opportunity.documents ?? [],
     documentCount: opportunity.document_count ?? 0,
+    firstSeenAt: opportunity.first_seen_at,
   };
 }
 
@@ -145,6 +146,12 @@ export default function App() {
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [facetCounts, setFacetCounts] = useState<
+    Record<string, Record<string, number>>
+  >({});
+  const [notices, setNotices] = useState<string[]>([]);
+  const loadSeq = useRef(0);
+  const facetSeq = useRef(0);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -182,33 +189,13 @@ export default function App() {
     return () => controller.abort();
   }, []);
 
-  // While browsing, cities use the complete canonical list, not the
-  // tender-scoped facets, so the city dropdown never looks half empty. A
-  // keyword search replaces it with the facets of its own matches (see the
-  // facet effect below).
-  useEffect(() => {
-    if (searchQuery) {
-      return;
-    }
-    const controller = new AbortController();
-    listLocations(controller.signal)
-      .then(setLocations)
-      .catch((error: unknown) => {
-        if (controller.signal.aborted || isAbortError(error)) {
-          return;
-        }
-        setLocations([]);
-      });
-    return () => controller.abort();
-  }, [searchQuery]);
-
-  // Every dropdown follows the live facets, so each option leads to at
-  // least one tender; each facet ignores its own filter, keeping the
-  // current choice valid. Industry, category and department list only the
-  // values the tenders carry, and a keyword search narrows them all to
-  // its own matches, so no option is offered that the results lack.
+  // Every dropdown ALWAYS comes from /facets, scoped to the other active
+  // filters and keyword, with counts ("Lahore (24)"). Zero-result options
+  // are never offered. After each facet refresh every selected value is
+  // re-validated; invalid selections are cleared with a visible notice.
   useEffect(() => {
     const controller = new AbortController();
+    const seq = ++facetSeq.current;
     getFacets(
       {
         q: searchQuery || undefined,
@@ -221,25 +208,72 @@ export default function App() {
         sector: filters.sector || undefined,
         department: filters.department || undefined,
         procurementType: filters.procurementType || undefined,
-        buyer: filters.buyer || undefined,
-        status: filters.status || undefined,
-        exclude:
-          filters.excludeWords.length > 0 ? filters.excludeWords : undefined,
-        deadlineFrom: filters.deadlineFrom || undefined,
-        deadlineTo: filters.deadlineTo || undefined,
         includeDuplicates: filters.includeDuplicates || undefined,
       },
       controller.signal,
     )
       .then((next) => {
-        const keywordScope = searchQuery.trim() !== "";
+        if (seq !== facetSeq.current || controller.signal.aborted) {
+          return;
+        }
         setCategories(next.categories);
         setSectors(next.sectors);
         setDepartments(next.departments);
         setProcurementTypes(next.procurement_types);
-        setSourceFacetIds(keywordScope ? next.source_ids : undefined);
-        if (keywordScope) {
-          setLocations(next.locations);
+        setLocations(next.locations);
+        setSourceFacetIds(next.source_ids);
+        setFacetCounts(next.counts ?? {});
+
+        const cleared: string[] = [];
+        const nextFilters: FilterValues = { ...filters };
+        const checks: {
+          key: "location" | "sector" | "category" | "department" | "procurementType";
+          label: string;
+          offered: string[];
+        }[] = [
+          { key: "location", label: "City", offered: next.locations },
+          { key: "sector", label: "Industry", offered: next.sectors },
+          { key: "category", label: "Category", offered: next.categories },
+          { key: "department", label: "Department", offered: next.departments },
+          {
+            key: "procurementType",
+            label: "Type",
+            offered: next.procurement_types,
+          },
+        ];
+        for (const check of checks) {
+          const value = nextFilters[check.key];
+          if (
+            value &&
+            !check.offered.some(
+              (option) => option.toLowerCase() === value.toLowerCase(),
+            )
+          ) {
+            nextFilters[check.key] = "";
+            cleared.push(
+              `${check.label} '${value}' cleared: no matching tenders`,
+            );
+          }
+        }
+        const offeredSources = new Set(next.source_ids);
+        const keptSources = nextFilters.sourceIds.filter((id) =>
+          offeredSources.has(id),
+        );
+        if (keptSources.length !== nextFilters.sourceIds.length) {
+          for (const id of nextFilters.sourceIds) {
+            if (!offeredSources.has(id)) {
+              const name = sources.find((s) => s.id === id)?.name ?? String(id);
+              cleared.push(
+                `Source '${name}' cleared: no matching tenders`,
+              );
+            }
+          }
+          nextFilters.sourceIds = keptSources;
+        }
+        if (cleared.length > 0) {
+          setFilters(nextFilters);
+          setOffset(0);
+          setNotices((prev) => Array.from(new Set([...prev, ...cleared])));
         }
       })
       .catch((error: unknown) => {
@@ -252,6 +286,7 @@ export default function App() {
     return () => controller.abort();
   }, [
     searchQuery,
+    sources,
     filters.sourceKinds,
     filters.sourceIds,
     filters.location,
@@ -259,11 +294,6 @@ export default function App() {
     filters.sector,
     filters.department,
     filters.procurementType,
-    filters.buyer,
-    filters.status,
-    filters.excludeWords,
-    filters.deadlineFrom,
-    filters.deadlineTo,
     filters.includeDuplicates,
   ]);
 
@@ -272,6 +302,7 @@ export default function App() {
       return;
     }
     const controller = new AbortController();
+    const seq = ++loadSeq.current;
     setLoading(true);
     setError(null);
     const params = { limit: PAGE_SIZE, offset };
@@ -286,13 +317,7 @@ export default function App() {
       sector: filters.sector || undefined,
       department: filters.department || undefined,
       procurementType: filters.procurementType || undefined,
-      buyer: filters.buyer || undefined,
-      status: filters.status || undefined,
-      exclude:
-        filters.excludeWords.length > 0 ? filters.excludeWords : undefined,
       includeDuplicates: filters.includeDuplicates || undefined,
-      deadlineFrom: filters.deadlineFrom || undefined,
-      deadlineTo: filters.deadlineTo || undefined,
     };
     const load = searchQuery
       ? searchOpportunities(
@@ -300,6 +325,7 @@ export default function App() {
           { ...params, ...filterParams },
           controller.signal,
         ).then((page) => {
+          if (seq !== loadSeq.current) return;
           setRows(page.results.map(hitToRow));
           setTotal(page.total);
         })
@@ -307,12 +333,17 @@ export default function App() {
           { ...params, ...filterParams, sort: filters.sort },
           controller.signal,
         ).then((page) => {
+          if (seq !== loadSeq.current) return;
           setRows(page.opportunities.map(toRow));
           setTotal(page.total);
         });
     load
       .catch((err: unknown) => {
-        if (controller.signal.aborted || isAbortError(err)) {
+        if (
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          seq !== loadSeq.current
+        ) {
           return;
         }
         setRows([]);
@@ -328,7 +359,9 @@ export default function App() {
         }
       })
       .finally(() => {
-        if (!controller.signal.aborted) {
+        // Only the newest request may hide the spinner: an aborted
+        // request finishing late must never clear a newer one's loading.
+        if (seq === loadSeq.current) {
           setLoading(false);
         }
       });
@@ -353,8 +386,105 @@ export default function App() {
   }, [filters, searchQuery, route.page]);
 
   function handleFiltersChange(next: FilterValues) {
+    setNotices([]);
     setFilters(next);
     setOffset(0);
+  }
+
+  type Chip = { key: string; label: string; remove: () => void };
+  const activeChips: Chip[] = [];
+  const sourceNameById = new Map(sources.map((s) => [s.id, s.name]));
+  if (searchQuery.trim()) {
+    activeChips.push({
+      key: "search",
+      label: `Search: ${searchQuery.trim()}`,
+      remove: handleClearSearch,
+    });
+  }
+  for (const id of filters.sourceIds) {
+    activeChips.push({
+      key: `source:${id}`,
+      label: `Source: ${sourceNameById.get(id) ?? id}`,
+      remove: () =>
+        handleFiltersChange({
+          ...filters,
+          sourceIds: filters.sourceIds.filter((item) => item !== id),
+        }),
+    });
+  }
+  if (filters.location) {
+    activeChips.push({
+      key: "location",
+      label: `City: ${filters.location}`,
+      remove: () => handleFiltersChange({ ...filters, location: "" }),
+    });
+  }
+  if (filters.sector) {
+    activeChips.push({
+      key: "sector",
+      label: `Industry: ${filters.sector}`,
+      remove: () => handleFiltersChange({ ...filters, sector: "" }),
+    });
+  }
+  if (filters.category) {
+    activeChips.push({
+      key: "category",
+      label: `Category: ${filters.category}`,
+      remove: () => handleFiltersChange({ ...filters, category: "" }),
+    });
+  }
+  if (filters.department) {
+    activeChips.push({
+      key: "department",
+      label: `Department: ${filters.department}`,
+      remove: () => handleFiltersChange({ ...filters, department: "" }),
+    });
+  }
+  if (filters.procurementType) {
+    activeChips.push({
+      key: "procurementType",
+      label: `Type: ${filters.procurementType}`,
+      remove: () => handleFiltersChange({ ...filters, procurementType: "" }),
+    });
+  }
+  if (filters.sort !== "closing") {
+    activeChips.push({
+      key: "sort",
+      label: `Sort: ${filters.sort === "newest" ? "Newest first" : filters.sort}`,
+      remove: () => handleFiltersChange({ ...filters, sort: "closing" }),
+    });
+  }
+  if (filters.includeDuplicates) {
+    activeChips.push({
+      key: "includeDuplicates",
+      label: "Mirror listings",
+      remove: () =>
+        handleFiltersChange({ ...filters, includeDuplicates: false }),
+    });
+  }
+  const hasNonDefaultSourceKinds =
+    filters.sourceKinds.length > 0 &&
+    !(
+      filters.sourceKinds.length === 2 &&
+      filters.sourceKinds.includes("government") &&
+      filters.sourceKinds.includes("corporate")
+    );
+  if (hasNonDefaultSourceKinds) {
+    activeChips.push({
+      key: "sourceKinds",
+      label: `Source type: ${filters.sourceKinds.join(", ")}`,
+      remove: () =>
+        handleFiltersChange({
+          ...filters,
+          sourceKinds: [...EMPTY_FILTERS.sourceKinds],
+          sourceIds: [],
+        }),
+    });
+  }
+  function clearAll() {
+    setSearchInput("");
+    setSearchQuery("");
+    handleFiltersChange({ ...EMPTY_FILTERS });
   }
 
   function handleSubmitSearch(query: string) {
@@ -426,7 +556,8 @@ export default function App() {
                   TenderScout AI pulls verified public procurement notices from
                   Pakistan&apos;s official portals, collapses duplicates onto one
                   record, and watches deadlines for you. Search, filter, and
-                  draft bid documents from a tender&apos;s detail page.
+                  open a tender&apos;s page to fetch its details, documents and
+                  answers from those files.
                 </p>
                 <div className="mt-6 hidden flex-wrap items-center gap-3 sm:flex">
                   <button
@@ -483,11 +614,61 @@ export default function App() {
                 sectors={sectors}
                 departments={departments}
                 procurementTypes={procurementTypes}
+                counts={facetCounts}
                 visibleSourceIds={sourceFacetIds}
                 disabled={false}
                 onChange={handleFiltersChange}
               />
             </div>
+
+            {notices.length > 0 ? (
+              <div
+                role="status"
+                className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-sm text-amber-200"
+              >
+                <div className="space-y-0.5">
+                  {notices.map((notice) => (
+                    <p key={notice}>{notice}</p>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setNotices([])}
+                  className="rounded border border-amber-500/40 px-2 py-1 text-xs font-medium transition hover:bg-amber-500/20"
+                >
+                  Dismiss
+                </button>
+              </div>
+            ) : null}
+
+            {activeChips.length > 0 ? (
+              <div className="mt-4 flex flex-wrap items-center gap-2">
+                {activeChips.map((chip) => (
+                  <span
+                    key={chip.key}
+                    className="inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/10 py-1 pl-3 pr-1 text-xs text-sky-200"
+                  >
+                    {chip.label}
+                    <button
+                      type="button"
+                      aria-label={`Remove ${chip.label}`}
+                      title={`Remove ${chip.label}`}
+                      onClick={chip.remove}
+                      className="inline-flex h-5 w-5 items-center justify-center rounded-full transition hover:bg-sky-500/30"
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+                <button
+                  type="button"
+                  onClick={clearAll}
+                  className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-300 transition hover:border-slate-600 hover:bg-slate-800"
+                >
+                  Clear all
+                </button>
+              </div>
+            ) : null}
 
             {searchQuery ? (
               <p className="mt-4 text-sm text-slate-400">
@@ -522,6 +703,41 @@ export default function App() {
                   rows={rows}
                   loading={loading}
                   onSelect={openDetail}
+                  emptyState={
+                    <div className="space-y-3">
+                      <p className="text-base font-semibold text-slate-200">
+                        No tenders match
+                      </p>
+                      {searchQuery.trim() ? (
+                        <p className="text-sm text-slate-400">
+                          Try fewer words or remove a filter.
+                        </p>
+                      ) : null}
+                      {activeChips.length > 0 ? (
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          {activeChips.map((chip) => (
+                            <button
+                              key={chip.key}
+                              type="button"
+                              onClick={chip.remove}
+                              className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-300 transition hover:border-sky-500/50 hover:bg-slate-800"
+                            >
+                              Remove {chip.label}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
+                      <div>
+                        <button
+                          type="button"
+                          onClick={clearAll}
+                          className="rounded-lg bg-gradient-to-r from-sky-500 to-indigo-500 px-4 py-2 text-sm font-semibold text-white transition hover:from-sky-400 hover:to-indigo-400"
+                        >
+                          Clear all
+                        </button>
+                      </div>
+                    </div>
+                  }
                 />
                 <Pagination
                   offset={offset}

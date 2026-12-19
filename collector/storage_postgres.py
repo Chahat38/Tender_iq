@@ -39,9 +39,13 @@ from search import (
     SearchResult,
 )
 from storage_common import (
+    DOCUMENT_PROCESSING_STATUSES,
+    NULL_DEADLINE_FILTER,
+    PROCESSING_STATUSES,
     TRACKED_FIELDS as _TRACKED_FIELDS,
     collect_changes,
     db_value,
+    document_kind_for_url,
     filename_from_url,
     interleave_by_source,
     plan_document_sync,
@@ -69,6 +73,8 @@ _INSERT_COLUMNS = (
     "location",
     "province",
     "sector",
+    "sector_source",
+    "sector_confidence",
     "department",
     "category",
     "procurement_type",
@@ -82,7 +88,14 @@ _INSERT_COLUMNS = (
 #: Text columns the SQLite FTS5 backend indexes (search.py). The
 #: Postgres search fallback matches in exactly these columns so both
 #: backends agree on what a query can hit.
-_PG_SEARCH_COLUMNS = ("title", "description", "category", "location", "reference_number")
+_PG_SEARCH_COLUMNS = (
+    "title",
+    "organization",
+    "description",
+    "category",
+    "location",
+    "reference_number",
+)
 
 #: Hard cap on results per search() call, mirroring search.py.
 _PG_RESULT_LIMIT_MAX = 200
@@ -188,15 +201,25 @@ class PostgresStorage:
         return _serialise(row)
 
     def list_sources(self) -> list[dict[str, Any]]:
-        """Return every source row plus tender count, last success and latest error."""
+        """Return every source row plus tender counts and latest run health."""
         with self.conn.cursor() as cur:
             cur.execute(
                 "SELECT s.*, "
                 "(SELECT COUNT(*) FROM opportunities o "
                 " WHERE o.source_id = s.id) AS opportunity_count, "
+                "(SELECT COUNT(*) FROM opportunities o WHERE o.source_id = s.id "
+                " AND (o.deadline IS NULL OR o.deadline > NOW())) AS open_count, "
+                "(SELECT COUNT(*) FROM opportunities o WHERE o.source_id = s.id "
+                " AND o.deadline IS NOT NULL AND o.deadline <= NOW()) AS expired_count, "
                 "(SELECT l.finished_at FROM source_fetch_logs l "
                 " WHERE l.source_id = s.id AND l.failed = 0 "
                 " ORDER BY l.id DESC LIMIT 1) AS last_success_at, "
+                "(SELECT l.found FROM source_fetch_logs l "
+                " WHERE l.source_id = s.id ORDER BY l.id DESC LIMIT 1) AS last_found, "
+                "(SELECT l.created FROM source_fetch_logs l "
+                " WHERE l.source_id = s.id ORDER BY l.id DESC LIMIT 1) AS last_new, "
+                "(SELECT l.updated FROM source_fetch_logs l "
+                " WHERE l.source_id = s.id ORDER BY l.id DESC LIMIT 1) AS last_updated, "
                 "(SELECT l.error_message FROM source_fetch_logs l "
                 " WHERE l.source_id = s.id "
                 " ORDER BY l.id DESC LIMIT 1) AS last_error "
@@ -474,6 +497,8 @@ class PostgresStorage:
                 "location": normalized.location,
                 "province": normalized.province,
                 "sector": normalized.sector,
+                "sector_source": normalized.sector_source,
+                "sector_confidence": normalized.sector_confidence,
                 "department": normalized.department,
                 "category": normalized.category,
                 "procurement_type": normalized.procurement_type,
@@ -511,12 +536,17 @@ class PostgresStorage:
         opportunity_id = int(existing["id"])
         stored_docs = self._document_urls(opportunity_id)
         changes = collect_changes(existing, stored_docs, normalized)
+        # Same corrigendum rule as SQLite: only a source-content hash
+        # change invalidates stored summaries and returns the row to the
+        # processing queue.
+        hash_changed = new_hash != str(existing.get("content_hash") or "")
 
         if not changes:
             with self.conn.cursor() as cur:
                 cur.execute(
-                    "UPDATE opportunities SET last_verified_at = %s WHERE id = %s",
-                    (now, opportunity_id),
+                    "UPDATE opportunities SET last_seen_at = %s, "
+                    "last_verified_at = %s WHERE id = %s",
+                    (now, now, opportunity_id),
                 )
             self.conn.commit()
             return "unchanged"
@@ -528,9 +558,18 @@ class PostgresStorage:
                 )
                 cur.execute(
                     "INSERT INTO opportunity_updates "
-                    "(opportunity_id, field, old_value, new_value, detected_at, update_type) "
-                    "VALUES (%s, %s, %s, %s, %s, %s)",
-                    (opportunity_id, field_name, old_value, new_value, now, update_type),
+                    "(opportunity_id, field, old_value, new_value, detected_at, "
+                    "update_type, is_corrigendum) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                    (
+                        opportunity_id,
+                        field_name,
+                        old_value,
+                        new_value,
+                        now,
+                        update_type,
+                        hash_changed,
+                    ),
                 )
             column_changes = [c for c in changes if c[0] in _TRACKED_FIELDS]
             set_clauses = [f"{name} = %s" for name, _, _ in column_changes]
@@ -540,9 +579,17 @@ class PostgresStorage:
                 "last_seen_at = %s",
                 "last_verified_at = %s",
             ]
+            params += [new_hash, now, now]
+            if hash_changed:
+                set_clauses += [
+                    "status = 'pending'",
+                    "failure_reason = NULL",
+                    "last_updated = %s",
+                ]
+                params.append(now)
             cur.execute(
                 f"UPDATE opportunities SET {', '.join(set_clauses)} WHERE id = %s",
-                (*params, new_hash, now, now, opportunity_id),
+                (*params, opportunity_id),
             )
             self._sync_documents(cur, opportunity_id, normalized.document_urls)
         self.conn.commit()
@@ -617,9 +664,14 @@ class PostgresStorage:
             cur.execute("DELETE FROM opportunity_documents WHERE id = %s", (document_id,))
         for url in plan["insert"]:
             cur.execute(
-                "INSERT INTO opportunity_documents (opportunity_id, url, filename) "
-                "VALUES (%s, %s, %s)",
-                (opportunity_id, url, filename_from_url(url)),
+                "INSERT INTO opportunity_documents "
+                "(opportunity_id, url, filename, kind) VALUES (%s, %s, %s, %s)",
+                (
+                    opportunity_id,
+                    url,
+                    filename_from_url(url),
+                    document_kind_for_url(url),
+                ),
             )
         report = sync_report(
             len(plan["insert"]),
@@ -701,6 +753,370 @@ class PostgresStorage:
             )
             rows = cur.fetchall()
         return [_serialise(row) for row in rows]
+
+    def get_opportunity_detail_fields(
+        self, opportunity_id: int
+    ) -> list[dict[str, Any]]:
+        """Details last read from this tender's source page."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT label, value, source_url, fetched_at "
+                "FROM opportunity_detail_fields WHERE opportunity_id = %s "
+                "ORDER BY id",
+                (opportunity_id,),
+            )
+            rows = cur.fetchall()
+        return [_serialise(row) for row in rows]
+
+    def replace_opportunity_detail_fields(
+        self, opportunity_id: int, fields: list[dict[str, Any]]
+    ) -> int:
+        """Replace the detail table of one tender (idempotent)."""
+        now = utc_now_iso()
+        seen: set[str] = set()
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM opportunity_detail_fields "
+                "WHERE opportunity_id = %s",
+                (opportunity_id,),
+            )
+            for row in fields:
+                label = str(row.get("label") or "").strip()
+                value = str(row.get("value") or "").strip()
+                if not label or not value or label in seen:
+                    continue
+                seen.add(label)
+                cur.execute(
+                    "INSERT INTO opportunity_detail_fields "
+                    "(opportunity_id, label, value, source_url, fetched_at) "
+                    "VALUES (%s, %s, %s, %s, %s)",
+                    (
+                        opportunity_id,
+                        label,
+                        value,
+                        row.get("source_url"),
+                        row.get("fetched_at") or now,
+                    ),
+                )
+        self.conn.commit()
+        return len(seen)
+
+    def apply_opportunity_detail_updates(
+        self,
+        opportunity_id: int,
+        changes: dict[str, tuple[Any, Any]],
+        *,
+        update_type: str = "detail_refresh",
+        detected_at: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Write selected column changes and one history row per change."""
+        allowed = set(_TRACKED_FIELDS)
+        filtered = {k: v for k, v in changes.items() if k in allowed}
+        if not filtered:
+            return []
+        now = detected_at or utc_now_iso()
+        written: list[dict[str, Any]] = []
+        with self.conn.cursor() as cur:
+            for column, (old, new) in filtered.items():
+                cur.execute(
+                    f"UPDATE opportunities SET {column} = %s WHERE id = %s",
+                    (new, opportunity_id),
+                )
+                cur.execute(
+                    "INSERT INTO opportunity_updates "
+                    "(opportunity_id, field, old_value, new_value, detected_at, "
+                    "update_type, is_corrigendum) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, false)",
+                    (opportunity_id, column, old, new, now, update_type),
+                )
+                written.append({"field": column, "old": old, "new": new})
+            cur.execute(
+                "UPDATE opportunities SET last_updated = %s WHERE id = %s",
+                (now, opportunity_id),
+            )
+        self.conn.commit()
+        return written
+
+    def create_fetch_run(
+        self,
+        run_id: str,
+        opportunity_id: int,
+        *,
+        page_url: str | None,
+        page_text: str | None,
+        candidates: list[dict[str, Any]],
+        details: list[dict[str, Any]],
+        status: str = "running",
+        created_at: str | None = None,
+    ) -> None:
+        """Create one staged fetch run (state lives in the database)."""
+        now = created_at or utc_now_iso()
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO opportunity_fetch_runs (id, opportunity_id, status, "
+                "page_url, page_text, candidates, results, details, "
+                "error_message, created_at, updated_at, finished_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, '{}', %s, NULL, %s, %s, NULL)",
+                (
+                    run_id,
+                    opportunity_id,
+                    status,
+                    page_url,
+                    page_text,
+                    json.dumps(candidates),
+                    json.dumps(details),
+                    now,
+                    now,
+                ),
+            )
+        self.conn.commit()
+
+    def get_fetch_run(self, run_id: str) -> dict[str, Any] | None:
+        """One staged fetch run by id, or None."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM opportunity_fetch_runs WHERE id = %s", (run_id,)
+            )
+            row = cur.fetchone()
+        return _serialise(row) if row is not None else None
+
+    def update_fetch_run(
+        self,
+        run_id: str,
+        *,
+        status: str | None = None,
+        candidates: list[dict[str, Any]] | None = None,
+        results: dict[str, Any] | None = None,
+        details: list[dict[str, Any]] | None = None,
+        error_message: str | None = None,
+        finished_at: str | None = None,
+    ) -> None:
+        """Update the stored stage state of one fetch run."""
+        row = self.get_fetch_run(run_id)
+        if row is None:
+            return
+        now = utc_now_iso()
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "UPDATE opportunity_fetch_runs SET status = %s, candidates = %s, "
+                "results = %s, details = %s, error_message = %s, "
+                "updated_at = %s, finished_at = %s WHERE id = %s",
+                (
+                    status if status is not None else row.get("status"),
+                    json.dumps(candidates)
+                    if candidates is not None
+                    else row.get("candidates"),
+                    json.dumps(results)
+                    if results is not None
+                    else row.get("results"),
+                    json.dumps(details)
+                    if details is not None
+                    else row.get("details"),
+                    error_message
+                    if error_message is not None
+                    else row.get("error_message"),
+                    now,
+                    finished_at
+                    if finished_at is not None
+                    else row.get("finished_at"),
+                    run_id,
+                ),
+            )
+        self.conn.commit()
+
+    def latest_completed_fetch_run(
+        self, opportunity_id: int
+    ) -> dict[str, Any] | None:
+        """Most recent finished fetch run for one tender, or None."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM opportunity_fetch_runs WHERE opportunity_id = %s "
+                "AND status = 'complete' ORDER BY finished_at DESC LIMIT 1",
+                (opportunity_id,),
+            )
+            row = cur.fetchone()
+        return _serialise(row) if row is not None else None
+
+    def count_active_fetch_runs(self, *, stale_before: str) -> int:
+        """Fresh runs still marked running (concurrency limit)."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM opportunity_fetch_runs "
+                "WHERE status = 'running' AND updated_at >= %s",
+                (stale_before,),
+            )
+            row = cur.fetchone()
+        return int(row["n"]) if row is not None else 0
+
+    # ------------------------------------------------------------------
+    # processing lifecycle queue (parity with the SQLite backend)
+    # ------------------------------------------------------------------
+
+    def list_tenders_for_processing(
+        self,
+        limit: int = 0,
+        *,
+        statuses: tuple[str, ...] = ("pending",),
+        source_name: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return tenders the worker should process next (priority first)."""
+        if not statuses:
+            return []
+        unknown = set(statuses) - set(PROCESSING_STATUSES)
+        if unknown:
+            raise ValueError(f"unknown processing status: {sorted(unknown)}")
+        placeholders = ", ".join(["%s"] * len(statuses))
+        sql = (
+            "SELECT o.id, o.external_id, o.title, o.source_id, "
+            "s.name AS source_name, o.status, o.priority, o.last_updated, "
+            "o.source_url, o.content_hash FROM opportunities o "
+            "JOIN procurement_sources s ON s.id = o.source_id "
+            f"WHERE o.status IN ({placeholders})"
+        )
+        params: list[Any] = list(statuses)
+        if source_name:
+            sql += " AND s.name = %s"
+            params.append(source_name)
+        sql += (
+            " ORDER BY o.priority DESC, "
+            "COALESCE(o.last_updated, o.first_seen_at) ASC, o.id ASC"
+        )
+        if limit and limit > 0:
+            sql += " LIMIT %s"
+            params.append(limit)
+        with self.conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        return [_serialise(row) or {} for row in rows]
+
+    def claim_tender_processing(
+        self, opportunity_id: int, *, stale_before: str
+    ) -> bool:
+        """Atomically claim one tender; a fresh claim by another worker wins."""
+        now = utc_now_iso()
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "UPDATE opportunities SET status = 'scraping', "
+                "last_updated = %s, failure_reason = NULL "
+                "WHERE id = %s AND (status = 'pending' OR "
+                "(status = 'scraping' AND last_updated IS NOT NULL "
+                "AND last_updated < %s))",
+                (now, opportunity_id, stale_before),
+            )
+            claimed = cur.rowcount > 0
+        if claimed:
+            self.conn.commit()
+        return claimed
+
+    def mark_tender_processing(
+        self,
+        opportunity_id: int,
+        status: str,
+        *,
+        failure_reason: str | None = None,
+        last_updated: str | None = None,
+    ) -> None:
+        """Record a finished/failed processing stage on one tender."""
+        if status not in PROCESSING_STATUSES:
+            raise ValueError(f"unknown processing status: {status}")
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "UPDATE opportunities SET status = %s, last_updated = %s, "
+                "failure_reason = %s WHERE id = %s",
+                (
+                    status,
+                    last_updated or utc_now_iso(),
+                    failure_reason if status == "failed" else None,
+                    opportunity_id,
+                ),
+            )
+        self.conn.commit()
+
+    def prioritize_tender(
+        self, opportunity_id: int, *, priority: int | None = None
+    ) -> int:
+        """Put a tender at the front of the queue (Postgres)."""
+        with self.conn.cursor() as cur:
+            if priority is None:
+                cur.execute(
+                    "SELECT COALESCE(MAX(priority), 0) + 1 AS next "
+                    "FROM opportunities"
+                )
+                priority = int(cur.fetchone()["next"])
+            cur.execute(
+                "UPDATE opportunities SET priority = %s, "
+                "status = CASE WHEN status IN ('parsed', 'embedded') "
+                "THEN 'pending' ELSE status END, "
+                "failure_reason = NULL, last_updated = %s WHERE id = %s",
+                (priority, utc_now_iso(), opportunity_id),
+            )
+            updated = cur.rowcount
+        self.conn.commit()
+        if not updated:
+            raise KeyError(opportunity_id)
+        return priority
+
+    def processing_queue_counts(self) -> dict[str, int]:
+        """Counts per lifecycle status for the future admin endpoint."""
+        counts = {status: 0 for status in PROCESSING_STATUSES}
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT status, COUNT(*) AS n FROM opportunities GROUP BY status"
+            )
+            for row in cur.fetchall():
+                status = str(row["status"] or "pending")
+                counts[status] = counts.get(status, 0) + int(row["n"])
+        return counts
+
+    def requeue_failed_tenders(self, limit: int = 0) -> int:
+        """Move failed tenders back to pending (Postgres)."""
+        sql = (
+            "UPDATE opportunities SET status = 'pending', "
+            "failure_reason = NULL, last_updated = %s WHERE status = 'failed'"
+        )
+        params: list[Any] = [utc_now_iso()]
+        if limit and limit > 0:
+            sql += (
+                " AND id IN (SELECT id FROM opportunities WHERE status = 'failed' "
+                "ORDER BY priority DESC, COALESCE(last_updated, first_seen_at) ASC "
+                "LIMIT %s)"
+            )
+            params.append(limit)
+        with self.conn.cursor() as cur:
+            cur.execute(sql, params)
+            changed = cur.rowcount
+        self.conn.commit()
+        return int(changed)
+
+    def mark_document_processing(
+        self,
+        document_id: int,
+        status: str,
+        *,
+        reason: str | None = None,
+        document_summary: str | None = None,
+        extracted_content_hash: str | None = None,
+        extracted_at: str | None = None,
+    ) -> None:
+        """Record one document's processing result (Postgres)."""
+        if status not in DOCUMENT_PROCESSING_STATUSES:
+            raise ValueError(f"unknown document status: {status}")
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "UPDATE opportunity_documents SET processing_status = %s, "
+                "processing_reason = %s, document_summary = %s, "
+                "extracted_content_hash = %s, "
+                "extracted_at = COALESCE(%s, extracted_at) WHERE id = %s",
+                (
+                    status,
+                    reason if status == "failed" else None,
+                    document_summary,
+                    extracted_content_hash,
+                    extracted_at,
+                    document_id,
+                ),
+            )
+        self.conn.commit()
 
     # ------------------------------------------------------------------
     # document pipeline (Stage 5)
@@ -841,6 +1257,9 @@ class PostgresStorage:
         provider: str | None = None,
         model: str | None = None,
         error_message: str | None = None,
+        research_session_id: str | None = None,
+        research_expires_at: str | None = None,
+        research_progress: str | None = None,
         created_at: str | None = None,
     ) -> None:
         """Insert or update the analysis row for one tender (Postgres)."""
@@ -848,9 +1267,10 @@ class PostgresStorage:
         with self.conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO tender_analyses (opportunity_id, status, stage, "
-                "fingerprint, result, sources, provider, model, "
-                "error_message, created_at, updated_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "fingerprint, result, sources, provider, model, error_message, "
+                "research_session_id, research_expires_at, research_progress, "
+                "created_at, updated_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
                 "ON CONFLICT (opportunity_id) DO UPDATE SET "
                 "status = excluded.status, "
                 "stage = COALESCE(excluded.stage, tender_analyses.stage), "
@@ -860,10 +1280,17 @@ class PostgresStorage:
                 "provider = COALESCE(excluded.provider, tender_analyses.provider), "
                 "model = COALESCE(excluded.model, tender_analyses.model), "
                 "error_message = excluded.error_message, "
+                "research_session_id = COALESCE(excluded.research_session_id, "
+                "tender_analyses.research_session_id), "
+                "research_expires_at = COALESCE(excluded.research_expires_at, "
+                "tender_analyses.research_expires_at), "
+                "research_progress = COALESCE(excluded.research_progress, "
+                "tender_analyses.research_progress), "
                 "updated_at = excluded.updated_at",
                 (
                     opportunity_id, status, stage, fingerprint, result, sources,
-                    provider, model, error_message, now, now,
+                    provider, model, error_message, research_session_id,
+                    research_expires_at, research_progress, now, now,
                 ),
             )
         self.conn.commit()
@@ -976,15 +1403,16 @@ class PostgresStorage:
                 cur.execute(
                     "INSERT INTO tender_document_chunks "
                     "(opportunity_id, document_id, chunk_index, "
-                    "document_name, page, source_url, text, content_hash, "
-                    "embedding_model, embedding, created_at) VALUES "
-                    "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    "document_name, page, section, source_url, text, "
+                    "content_hash, embedding_model, embedding, created_at) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                     (
                         opportunity_id,
                         document_id,
                         int(chunk["chunk_index"]),
                         document_name,
                         int(chunk["page"]),
+                        chunk.get("section"),
                         source_url,
                         str(chunk["text"]),
                         str(chunk["content_hash"]),
@@ -1004,7 +1432,7 @@ class PostgresStorage:
         with self.conn.cursor() as cur:
             cur.execute(
                 "SELECT id, opportunity_id, document_id, chunk_index, "
-                "document_name, page, source_url, text, content_hash, "
+                "document_name, page, section, source_url, text, content_hash, "
                 "embedding_model, embedding, created_at "
                 "FROM tender_document_chunks WHERE opportunity_id = %s "
                 "ORDER BY document_id, chunk_index",
@@ -1040,22 +1468,32 @@ class PostgresStorage:
         page_count: int | None,
         extraction_method: str | None,
         page_texts: str | None,
+        storage_path: str | None = None,
+        warnings: str | None = None,
+        duplicate_of: str | None = None,
+        access_status: str | None = None,
     ) -> int:
         """Store one discovered document and its access state (Postgres)."""
+        from analysis.fetch_docs import status_slug
+
+        slug = access_status or status_slug(status)
         with self.conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO opportunity_documents (opportunity_id, url, "
                 "filename, mime_type, byte_size, fetched_at, content_hash, "
-                "extracted_text, extracted_at, extraction_method, "
+                "storage_path, extracted_text, extracted_at, extraction_method, "
                 "extraction_status, page_count, page_texts, discovered_label, "
-                "access_status, access_reason, discovered_at) VALUES "
-                "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "access_status, access_reason, discovered_at, warnings, "
+                "duplicate_of) VALUES "
+                "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                "%s, %s, %s, %s, %s, %s) "
                 "ON CONFLICT (opportunity_id, url) DO UPDATE SET "
                 "filename = COALESCE(excluded.filename, opportunity_documents.filename), "
                 "mime_type = COALESCE(excluded.mime_type, opportunity_documents.mime_type), "
                 "byte_size = COALESCE(excluded.byte_size, opportunity_documents.byte_size), "
                 "fetched_at = COALESCE(excluded.fetched_at, opportunity_documents.fetched_at), "
                 "content_hash = COALESCE(excluded.content_hash, opportunity_documents.content_hash), "
+                "storage_path = COALESCE(excluded.storage_path, opportunity_documents.storage_path), "
                 "extracted_text = COALESCE(excluded.extracted_text, opportunity_documents.extracted_text), "
                 "extracted_at = COALESCE(excluded.extracted_at, opportunity_documents.extracted_at), "
                 "extraction_method = COALESCE(excluded.extraction_method, opportunity_documents.extraction_method), "
@@ -1065,14 +1503,16 @@ class PostgresStorage:
                 "discovered_label = COALESCE(excluded.discovered_label, opportunity_documents.discovered_label), "
                 "access_status = excluded.access_status, "
                 "access_reason = excluded.access_reason, "
-                "discovered_at = COALESCE(excluded.discovered_at, opportunity_documents.discovered_at) "
+                "discovered_at = COALESCE(excluded.discovered_at, opportunity_documents.discovered_at), "
+                "warnings = COALESCE(excluded.warnings, opportunity_documents.warnings), "
+                "duplicate_of = COALESCE(excluded.duplicate_of, opportunity_documents.duplicate_of) "
                 "RETURNING id",
                 (
                     opportunity_id, url, label, mime_type, byte_size, fetched_at,
-                    content_hash, extracted_text,
+                    content_hash, storage_path, extracted_text,
                     utc_now_iso() if extracted_text else None,
                     extraction_method, extraction_status, page_count, page_texts,
-                    label, status, reason, fetched_at,
+                    label, slug, reason, fetched_at, warnings, duplicate_of,
                 ),
             )
             row = cur.fetchone()
@@ -1680,16 +2120,19 @@ class PostgresStorage:
         )
         if sort == "closing":
             order_by = (
-                "(o.deadline IS NULL) ASC, o.deadline ASC, o.id DESC"
+                "CASE WHEN o.deadline IS NULL THEN 1 "
+                "WHEN o.deadline < NOW() THEN 2 ELSE 0 END ASC, "
+                "o.deadline ASC, o.id DESC"
             )
         else:
-            order_by = "o.id DESC"
+            order_by = "o.first_seen_at DESC, o.id DESC"
         with self.conn.cursor() as cur:
             cur.execute(
                 f"SELECT o.id, o.source_id, o.external_id, o.reference_number, "
                 "o.title, o.organization, o.description, o.source_url, "
                 "o.published_at, o.deadline, o.location, o.province, "
-                "o.sector, o.department, o.category, "
+                "o.sector, o.sector_source, o.sector_confidence, "
+                "o.department, o.category, "
                 "o.procurement_type, o.content_hash, o.first_seen_at, "
                 "o.last_seen_at, o.last_verified_at "
                 f"FROM opportunities o{clause} "
@@ -1923,8 +2366,8 @@ class PostgresStorage:
                 )
                 params.extend([now, now + timedelta(days=7)])
             else:
-                where.append("(o.deadline IS NOT NULL AND o.deadline <= %s)")
-                params.append(now)
+                # "closed" kept safe for old links; expired rows are never shown.
+                where.append("FALSE")
         if primary_only and source_id is None:
             where.append("o.is_primary = TRUE")
         clause = f" WHERE {' AND '.join(where)}" if where else ""
@@ -2022,10 +2465,15 @@ class PostgresStorage:
             "sector",
             "secondary_sector",
             "sector_source",
+            "sector_confidence",
             "department",
             "category",
         )
-        updates = [(key, values[key]) for key in allowed if values.get(key)]
+        updates = [
+            (key, values[key])
+            for key in allowed
+            if values.get(key) is not None and values.get(key) != ""
+        ]
         if not updates:
             return
         assignments = ", ".join(f"{key} = %s" for key, _ in updates)
@@ -2036,6 +2484,187 @@ class PostgresStorage:
                 f"UPDATE opportunities SET {assignments} WHERE id = %s", params
             )
         self.conn.commit()
+
+    def list_facets(
+        self,
+        *,
+        source_id: int | None = None,
+        source_ids: list[int] | None = None,
+        location: str | None = None,
+        category: str | None = None,
+        province: str | None = None,
+        sector: str | None = None,
+        department: str | None = None,
+        procurement_type: str | None = None,
+        keyword: str | None = None,
+        deadline_from: str | None = None,
+        deadline_to: str | None = None,
+        primary_only: bool = True,
+        exclude_expired: datetime | None = None,
+        exclude: str | list[str] | None = None,
+        status: str | None = None,
+        buyer: str | None = None,
+    ) -> dict[str, Any]:
+        """Facet options + counts with the same contract as SQLite."""
+        base: dict[str, Any] = dict(
+            source_id=source_id,
+            source_ids=source_ids,
+            location=location,
+            category=category,
+            province=province,
+            sector=sector,
+            department=department,
+            procurement_type=procurement_type,
+            deadline_from=deadline_from,
+            deadline_to=deadline_to,
+            primary_only=primary_only,
+            exclude=exclude,
+            status=status,
+            buyer=buyer,
+        )
+        fields = (
+            "province",
+            "location",
+            "category",
+            "sector",
+            "department",
+            "procurement_type",
+        )
+        plural = {
+            "province": "provinces",
+            "location": "locations",
+            "category": "categories",
+            "sector": "sectors",
+            "department": "departments",
+            "procurement_type": "procurement_types",
+        }
+        facets: dict[str, Any] = {"counts": {}}
+
+        def build_where(overrides: dict[str, Any]) -> tuple[str, list[Any]]:
+            args = {**base, **overrides}
+            clause, params = self._opportunity_filter_params(
+                source_id=args["source_id"],
+                deadline_before=None,
+                deadline_after=NULL_DEADLINE_FILTER,
+                location=args["location"],
+                category=args["category"],
+                organization=None,
+                province=args["province"],
+                deadline_from=args["deadline_from"],
+                deadline_to=args["deadline_to"],
+                primary_only=bool(args["primary_only"]),
+                procurement_type=args["procurement_type"],
+                sector=args["sector"],
+                department=args["department"],
+                source_ids=args["source_ids"],
+                exclude=args["exclude"],
+                status=args["status"],
+                buyer=args["buyer"],
+            )
+            inner = clause.strip()
+            where = (
+                inner[len("WHERE ") :]
+                if inner.upper().startswith("WHERE ")
+                else inner
+            )
+            parts = [where] if where else []
+            if exclude_expired is not None:
+                parts.append("(o.deadline IS NULL OR o.deadline > %s)")
+                params = [*params, exclude_expired]
+            if keyword:
+                tokens = self._search_tokens(keyword)
+                if not tokens:
+                    parts.append("FALSE")
+                else:
+                    kw_clause, kw_params, _, _ = self._search_clause(tokens)
+                    kw_where = kw_clause.strip()
+                    if kw_where.upper().startswith("WHERE "):
+                        kw_where = kw_where[len("WHERE ") :]
+                    if kw_where:
+                        parts.append(f"({kw_where})")
+                        params = [*params, *kw_params]
+            return (" WHERE " + " AND ".join(parts)) if parts else "", params
+
+        for field in fields:
+            clause, params = build_where({field: None})
+            not_empty = f"o.{field} IS NOT NULL AND o.{field} <> ''"
+            where = (
+                f"{clause} AND {not_empty}" if clause else f" WHERE {not_empty}"
+            )
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT lower(o.{field}) AS value, MIN(o.{field}) AS label, "
+                    f"COUNT(*) AS n FROM opportunities o{where} "
+                    "GROUP BY lower(o." + field + ") ORDER BY n DESC, value",
+                    params,
+                )
+                rows = cur.fetchall()
+            if field == "procurement_type":
+                labels = [str(row["label"]) for row in rows]
+                counts = {
+                    str(row["label"]).lower(): int(row["n"]) for row in rows
+                }
+                facets[plural[field]] = labels
+                facets["counts"][plural[field]] = counts
+            else:
+                ordered = sorted(rows, key=lambda row: str(row["value"]))
+                facets[plural[field]] = [str(row["value"]) for row in ordered]
+                facets["counts"][plural[field]] = {
+                    str(row["value"]): int(row["n"]) for row in ordered
+                }
+
+        clause, params = build_where({"source_id": None})
+        source_where = (
+            f"{clause} AND o.source_id IS NOT NULL"
+            if clause
+            else " WHERE o.source_id IS NOT NULL"
+        )
+        with self.conn.cursor() as cur:
+            cur.execute(
+                f"SELECT o.source_id, COUNT(*) AS n FROM opportunities o"
+                f"{source_where} GROUP BY o.source_id ORDER BY o.source_id",
+                params,
+            )
+            rows = cur.fetchall()
+        facets["source_ids"] = [
+            int(row["source_id"])
+            for row in rows
+            if row["source_id"] is not None
+        ]
+        facets["counts"]["source_ids"] = {
+            str(int(row["source_id"])): int(row["n"])
+            for row in rows
+            if row["source_id"] is not None
+        }
+        return facets
+
+    def prune_expired(self, now: datetime | None = None) -> int:
+        """Delete expired rows and stale undated rows (Postgres mirror)."""
+        import os
+
+        now = now or datetime.now(timezone.utc)
+        try:
+            stale_days = max(
+                1, int(os.environ.get("TENDERSCOUT_STALE_NO_DEADLINE_DAYS", "30"))
+            )
+        except ValueError:
+            stale_days = 30
+        cutoff = now - timedelta(days=stale_days)
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM opportunities WHERE deadline IS NOT NULL "
+                "AND deadline <= %s",
+                (now,),
+            )
+            removed = cur.rowcount or 0
+            cur.execute(
+                "DELETE FROM opportunities WHERE deadline IS NULL "
+                "AND last_seen_at < %s",
+                (cutoff,),
+            )
+            removed += cur.rowcount or 0
+        self.conn.commit()
+        return removed
 
     def list_distinct_procurement_types(self) -> list[str]:
         """Distinct procurement types, most common first (Postgres).
@@ -2083,12 +2712,13 @@ class PostgresStorage:
         limit: int = 50,
         *,
         now: Any = None,
+        since: Any = None,
         filter_clause: str | None = None,
         filter_params: list[Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """Primary rows published within the window, newest first."""
+        """Primary rows first seen within the window (or since ``since``)."""
         now = now or datetime.now(timezone.utc)
-        cutoff = (now - timedelta(days=days)).isoformat()
+        cutoff = since if since is not None else now - timedelta(days=days)
         limit = min(max(int(limit), 0), 500)
         extra, extra_params = _pg_append_filter(filter_clause, filter_params)
         with self.conn.cursor() as cur:
@@ -2100,10 +2730,10 @@ class PostgresStorage:
                 "o.procurement_type, o.content_hash, o.first_seen_at, "
                 "o.last_seen_at, o.last_verified_at "
                 "FROM opportunities o "
-                "WHERE o.is_primary = TRUE AND o.published_at IS NOT NULL "
-                "AND o.published_at >= %s" + extra +
-                " ORDER BY o.published_at DESC, o.id DESC LIMIT %s",
-                (cutoff, *extra_params, limit),
+                "WHERE o.is_primary = TRUE AND o.first_seen_at >= %s "
+                "AND (o.deadline IS NULL OR o.deadline > %s)" + extra +
+                " ORDER BY o.first_seen_at DESC, o.id DESC LIMIT %s",
+                (cutoff, now, *extra_params, limit),
             )
             rows = cur.fetchall()
         return [_serialise(row) for row in rows]
@@ -2154,6 +2784,8 @@ class PostgresStorage:
     def search(
         self, user_query: str, limit: int = 20, offset: int = 0, *,
         primary_only: bool = True, exclude_expired: datetime | None = None,
+        filter_clause: str | None = None,
+        filter_params: list[Any] | None = None,
     ) -> list[SearchResult]:
         """Search stored opportunities; best matches first.
 
@@ -2186,6 +2818,17 @@ class PostgresStorage:
             where, w_params = self._append_live_filter(
                 where, w_params, exclude_expired
             )
+        if filter_clause:
+            inner = filter_clause.strip()
+            if inner.upper().startswith("WHERE "):
+                inner = inner[len("WHERE ") :]
+            clause = f"o.id IN (SELECT id FROM opportunities WHERE {inner})"
+            if where.strip():
+                where = f"{where} AND ({clause})"
+                w_params = [*w_params, *(filter_params or [])]
+            else:
+                where = f" WHERE ({clause})"
+                w_params = [*(filter_params or [])]
         with self.conn.cursor() as cur:
             cur.execute(
                 "SELECT o.id, o.source_id, o.external_id, o.reference_number, "
@@ -2202,6 +2845,8 @@ class PostgresStorage:
     def search_count(
         self, user_query: str, *, primary_only: bool = True,
         exclude_expired: datetime | None = None,
+        filter_clause: str | None = None,
+        filter_params: list[Any] | None = None,
     ) -> int:
         """Return how many stored opportunities match ``user_query``.
 
@@ -2223,6 +2868,17 @@ class PostgresStorage:
             where, w_params = self._append_live_filter(
                 where, w_params, exclude_expired
             )
+        if filter_clause:
+            inner = filter_clause.strip()
+            if inner.upper().startswith("WHERE "):
+                inner = inner[len("WHERE ") :]
+            clause = f"o.id IN (SELECT id FROM opportunities WHERE {inner})"
+            if where.strip():
+                where = f"{where} AND ({clause})"
+                w_params = [*w_params, *(filter_params or [])]
+            else:
+                where = f" WHERE ({clause})"
+                w_params = [*(filter_params or [])]
         with self.conn.cursor() as cur:
             cur.execute(
                 f"SELECT COUNT(*) AS n FROM opportunities o{where}", w_params
@@ -2260,14 +2916,21 @@ class PostgresStorage:
         w_params: list[str] = []
         rank_terms: list[str] = []
         r_params: list[str] = []
-        for index, token in enumerate(tokens):
+        for token in tokens:
             escaped = _escape_like(token)
-            pattern = f"{escaped}%" if index == len(tokens) - 1 else f"%{escaped}%"
+            # Every word is a prefix stem (AND across all words).
+            pattern = f"%{escaped}%"
+            columns = list(_PG_SEARCH_COLUMNS)
             term = " OR ".join(
-                f"o.{col} ILIKE %s ESCAPE '\\'" for col in _PG_SEARCH_COLUMNS
+                f"o.{col} ILIKE %s ESCAPE '\\'" for col in columns
+            )
+            term += (
+                " OR coalesce((SELECT string_agg(d.extracted_text, ' ')"
+                " FROM opportunity_documents d WHERE d.opportunity_id = o.id), '')"
+                " ILIKE %s ESCAPE '\\'"
             )
             where.append(f"({term})")
-            w_params.extend([pattern] * len(_PG_SEARCH_COLUMNS))
+            w_params.extend([pattern] * (len(columns) + 1))
             for col, weight in (("title", 3), ("reference_number", 2)):
                 rank_terms.append(
                     f"(CASE WHEN o.{col} ILIKE %s ESCAPE '\\' THEN {weight} ELSE 0 END)"

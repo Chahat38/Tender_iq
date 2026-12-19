@@ -24,13 +24,29 @@ from . import store
 from .analyze import SourcePage, analyze_sources
 from .chat import Chunk, answer_question, build_chunks
 from .config import NOT_FOUND, AnalysisSettings
-from .discover import DiscoveryError, discover, linked_documents
+from .discover import DiscoveryError, discover
 from .embeddings import embed_texts
+from .errors import AnalysisCancelled
 from .extract import extract_document
-from .fetch_docs import fetch_candidate, host_allowed, source_family
-from .providers import ProviderError, embedding_settings_from_env
+from .fetch_docs import source_family
+from .providers import ProviderError, ProviderSettings, embedding_settings_from_env
+from .relevance import prioritize_documents
+from .research import research_tender
+from .session import (
+    ResearchSession,
+    SessionChunk,
+    SessionExpiredError,
+    default_session_manager,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _check_cancelled(event: Any | None) -> None:
+    """Stop cooperatively at a safe checkpoint, never mid-fetch."""
+    if event is not None and getattr(event, "is_set", lambda: False)():
+        raise AnalysisCancelled("analysis cancelled by user")
+
 
 TASK = "tender_analysis"
 TASK_CHAT = "tender_chat"
@@ -114,6 +130,11 @@ def analyze_opportunity(
     transport: Any = None,
     force: bool = False,
     use_ocr: bool = True,
+    temporary: bool = False,
+    session_manager: Any = None,
+    research_transport: Any = None,
+    research_provider_settings: ProviderSettings | None = None,
+    cancel_event: Any | None = None,
 ) -> dict[str, Any]:
     """Run every stage for one tender and return a report.
 
@@ -139,18 +160,51 @@ def analyze_opportunity(
             "skipped": True,
             "documents": [],
         }
-    save_status(storage, opportunity_id, status="running", stage=STAGE_DISCOVER)
+    manager = session_manager or (default_session_manager() if temporary else None)
+    session: ResearchSession | None = None
+    if temporary and manager is not None:
+        session = manager.create(
+            opportunity_id, source_url=str(opportunity.get("source_url") or "")
+        )
+        session.progress = {"stage": STAGE_DISCOVER, "status": "running"}
+        save_status(
+            storage,
+            opportunity_id,
+            status="running",
+            stage=STAGE_DISCOVER,
+            research_session_id=session.session_id,
+            research_expires_at=session.expires_at,
+            research_progress=json.dumps(session.progress),
+        )
+    else:
+        save_status(storage, opportunity_id, status="running", stage=STAGE_DISCOVER)
     adapter = adapter if adapter is not None else adapter_for(opportunity.get("source_name"))
+    _check_cancelled(cancel_event)
 
     try:
         discovery = discover(
             opportunity, adapter=adapter, client=client, settings=settings
         )
     except DiscoveryError as exc:
-        save_status(
-            storage, opportunity_id, status="failed", stage=STAGE_DISCOVER,
-            error_message=exc.reason,
-        )
+        if session is not None:
+            session.progress = {"stage": STAGE_DISCOVER, "status": "failed"}
+            if manager is not None:
+                manager.save(session, touch=False)
+            save_status(
+                storage,
+                opportunity_id,
+                status="failed",
+                stage=STAGE_DISCOVER,
+                error_message=exc.reason,
+                research_session_id=session.session_id,
+                research_expires_at=session.expires_at,
+                research_progress=json.dumps(session.progress),
+            )
+        else:
+            save_status(
+                storage, opportunity_id, status="failed", stage=STAGE_DISCOVER,
+                error_message=exc.reason,
+            )
         return {
             "opportunity_id": opportunity_id,
             "status": "failed",
@@ -171,6 +225,58 @@ def analyze_opportunity(
 
         http = (getattr(adapter, "http", None) if adapter else None) or PoliteClient()
 
+    if session is not None:
+        session.source_url = discovery.source_url
+        session.page_url = discovery.final_url
+        session.page_text = discovery.text
+        session.progress = {
+            "stage": STAGE_DOCUMENTS,
+            "status": "running",
+            "pages_discovered": 0,
+            "documents_discovered": len(discovery.candidates),
+            "documents_processed": 0,
+            "tables_extracted": 0,
+            "errors": [],
+        }
+        if manager is not None:
+            manager.save(session)
+        save_status(
+            storage,
+            opportunity_id,
+            status="running",
+            stage=STAGE_DOCUMENTS,
+            research_session_id=session.session_id,
+            research_expires_at=session.expires_at,
+            research_progress=json.dumps(session.progress),
+        )
+
+    _check_cancelled(cancel_event)
+    research = research_tender(
+        opportunity,
+        discovery,
+        client=http,
+        settings=settings,
+        allowed_hosts=allowed,
+        transport=research_transport,
+        extractor=extract_document,
+        use_ocr=use_ocr,
+        cancel_event=cancel_event,
+        provider_settings=research_provider_settings,
+    )
+    evidence_pages: list[SourcePage] = list(research.pages) or [
+        ("Tender page", 1, discovery.text)
+    ]
+    page_source_urls: dict[str, str] = dict(research.page_sources) or {
+        "Tender page": discovery.final_url or discovery.source_url
+    }
+    research_notes = list(research.notes)
+    if research.agent_mode != "deterministic":
+        research_notes.append(
+            f"research mode: {research.agent_mode}"
+            + (f" ({research.provider}/{research.model})" if research.provider else "")
+        )
+    prefetched_documents = research.documents
+
     existing_documents = {
         row["url"]: row for row in storage.get_documents(opportunity_id)
     }
@@ -184,119 +290,80 @@ def analyze_opportunity(
     embedding_model = embed_settings.model if embed_settings is not None else None
     documents: list[dict[str, Any]] = []
     save_status(storage, opportunity_id, status="running", stage=STAGE_READ)
-    queue = list(discovery.candidates[: settings.max_documents])
-    seen_urls = {candidate.url for candidate in queue}
-    queue_index = 0
-    while queue_index < len(queue) and len(documents) < settings.max_documents:
-        candidate = queue[queue_index]
-        queue_index += 1
-        result = fetch_candidate(
-            candidate, allowed_hosts=allowed, client=http, settings=settings
+    research_candidates = prioritize_documents(
+        research.candidates or discovery.candidates,
+        title=str(opportunity.get("title") or ""),
+        page_text=discovery.text,
+    )
+    queue = [
+        candidate
+        for candidate in research_candidates
+        if candidate.url in prefetched_documents
+    ][: settings.max_documents]
+    for candidate in queue:
+        entry: dict[str, Any] = dict(prefetched_documents[candidate.url])
+        entry["pages"] = list(entry.get("pages") or [])
+        name = str(entry.get("name") or _document_name(candidate.url, candidate.label))
+        content_hash = entry.get("content_hash")
+        existing = None if temporary else existing_documents.get(candidate.url)
+        same_document = bool(
+            existing
+            and content_hash
+            and existing.get("content_hash") == content_hash
+            and existing.get("page_texts")
         )
-        if (
-            result.ok
-            and result.data is not None
-            and (result.mime_type or "").startswith("text/html")
-            and candidate.kind == "embedded viewer"
-        ):
-            html = result.data.decode("utf-8", errors="replace")
-            linked = [
-                extra
-                for extra in linked_documents(
-                    html, result.final_url or candidate.url
-                )
-                if host_allowed(extra.url, allowed) and extra.url not in seen_urls
+        if same_document:
+            try:
+                raw_pages = json.loads(str(existing.get("page_texts")))
+            except (TypeError, ValueError):
+                raw_pages = []
+            pages = [
+                {"page": int(item["page"]), "text": str(item.get("text") or "")}
+                for item in raw_pages
+                if isinstance(item, dict) and "page" in item
             ]
-            if linked:
-                for extra in linked:
-                    seen_urls.add(extra.url)
-                    queue.append(extra)
-                # The viewer shell is not the document; the PDF it links to is.
-                continue
-        name = _document_name(result.final_url or candidate.url, candidate.label)
-        content_hash = sha256_hex(result.data) if result.data else None
-        existing = existing_documents.get(candidate.url)
-        entry: dict[str, Any] = {
-            "url": candidate.url,
-            "label": candidate.label,
-            "kind": candidate.kind,
-            "reason": candidate.reason,
-            "name": name,
-            "status": result.status,
-            "status_reason": result.reason,
-            "mime_type": result.mime_type,
-            "byte_size": result.byte_size,
-            "content_hash": content_hash,
-            "pages": [],
-        }
-        if result.ok and result.data is not None:
-            same_document = bool(
-                existing
-                and content_hash
-                and existing.get("content_hash") == content_hash
-                and existing.get("page_texts")
-            )
-            if same_document:
-                try:
-                    raw_pages = json.loads(str(existing.get("page_texts")))
-                except (TypeError, ValueError):
-                    raw_pages = []
-                pages = [
-                    {"page": int(item["page"]), "text": str(item.get("text") or "")}
-                    for item in raw_pages
-                    if isinstance(item, dict) and "page" in item
-                ]
-                if pages:
-                    entry["pages"] = pages
-                    entry["extraction_status"] = (
-                        existing.get("extraction_status") or "ok"
-                    )
-                    entry["extraction_reason"] = None
-                    entry["method"] = existing.get("extraction_method")
-                    entry["reused"] = True
-            if not entry["pages"]:
-                extracted = extract_document(
-                    result.data,
-                    result.mime_type,
-                    settings=settings,
-                    ocr=None if use_ocr else (lambda *_args: ("", None)),
-                    use_ocr=use_ocr,
-                )
-                entry["extraction_status"] = extracted.status
-                entry["extraction_reason"] = extracted.reason
-                entry["reused"] = False
-                if extracted.status == "ok":
-                    entry["pages"] = [
-                        {"page": page.page_number, "text": page.text}
-                        for page in extracted.pages
-                    ]
-                    entry["method"] = extracted.method
+            if pages:
+                entry["pages"] = pages
+                entry["extraction_status"] = existing.get("extraction_status") or "ok"
+                entry["extraction_reason"] = None
+                entry["method"] = existing.get("extraction_method")
+                entry["reused"] = True
+        entry.setdefault("extraction_status", None)
+        entry.setdefault("extraction_reason", None)
+        entry.setdefault("method", None)
+        entry.setdefault("reused", False)
         documents.append(entry)
         document_id = storage.record_discovered_document(
             opportunity_id,
             url=candidate.url,
             label=candidate.label,
-            mime_type=result.mime_type,
-            status=result.status,
-            reason=result.reason,
-            byte_size=result.byte_size,
+            mime_type=entry.get("mime_type"),
+            status=entry.get("status"),
+            reason=entry.get("status_reason"),
+            byte_size=entry.get("byte_size"),
             content_hash=content_hash,
             fetched_at=utc_now_iso(),
             extraction_status=entry.get("extraction_status"),
-            extracted_text="\n".join(page["text"] for page in entry["pages"]) or None,
+            extracted_text=None
+            if temporary
+            else "\n".join(page["text"] for page in entry["pages"]) or None,
             page_count=len(entry["pages"]) or None,
             extraction_method=entry.get("method"),
-            page_texts=json.dumps(
-                [
-                    {"page": page["page"], "text": page["text"][:20_000]}
-                    for page in entry["pages"]
-                ]
-            )
-            if entry["pages"]
-            else None,
+            page_texts=None
+            if temporary
+            else (
+                json.dumps(
+                    [
+                        {"page": page["page"], "text": page["text"][:20_000]}
+                        for page in entry["pages"]
+                    ]
+                )
+                if entry["pages"]
+                else None
+            ),
         )
         if entry["pages"]:
-            rows = existing_chunks.get(document_id, [])
+            rows = [] if temporary else existing_chunks.get(document_id, [])
             have_chunks = bool(rows)
             all_embedded = bool(rows) and all(
                 row.get("embedding") is not None for row in rows
@@ -354,38 +421,143 @@ def analyze_opportunity(
                             "embedding": embedding,
                         }
                     )
-                storage.replace_tender_document_chunks(
-                    opportunity_id,
-                    document_id,
-                    document_name=name,
-                    source_url=candidate.url,
-                    chunks=rows_to_store,
-                    embedding_model=embedding_model if vectors else None,
-                )
+                if temporary and session is not None:
+                    session.chunks.extend(
+                        SessionChunk(
+                            document=name,
+                            page=int(row["page"]),
+                            text=str(row["text"]),
+                            source_url=candidate.url,
+                            embedding=row.get("embedding"),
+                        )
+                        for row in rows_to_store
+                    )
+                    if vectors:
+                        session.embedding_model = embedding_model
+                else:
+                    storage.replace_tender_document_chunks(
+                        opportunity_id,
+                        document_id,
+                        document_name=name,
+                        source_url=candidate.url,
+                        chunks=rows_to_store,
+                        embedding_model=embedding_model if vectors else None,
+                    )
                 entry["chunks"] = len(rows_to_store)
                 entry["embedded"] = bool(vectors)
             else:
                 entry["chunks"] = len(rows)
                 entry["embedded"] = all_embedded
 
+    if temporary and session is not None:
+        source_name = "Tender page"
+        source_url = page_source_urls.get(
+            source_name, discovery.final_url or discovery.source_url
+        )
+        if not any(chunk.document == source_name for chunk in session.chunks):
+            session.chunks.extend(
+                SessionChunk(
+                    document=source_name,
+                    page=chunk.page,
+                    text=chunk.text,
+                    source_url=source_url,
+                )
+                for chunk in build_chunks([(source_name, 1, discovery.text)])
+            )
+        session.pages = [
+            {
+                "document": name,
+                "page": page,
+                "text": text,
+                "source_url": page_source_urls.get(name),
+            }
+            for name, page, text in evidence_pages
+        ]
+        session.documents = [
+            {
+                key: document.get(key)
+                for key in (
+                    "url",
+                    "name",
+                    "label",
+                    "kind",
+                    "status",
+                    "status_reason",
+                    "mime_type",
+                    "byte_size",
+                    "content_hash",
+                    "extraction_status",
+                    "extraction_reason",
+                    "extraction_warnings",
+                    "method",
+                    "reused",
+                    "chunks",
+                    "embedded",
+                )
+            }
+            for document in documents
+        ]
+        session.notes = list(research_notes)
+        session.tool_calls = list(research.tool_calls)
+        session.progress = {
+            **research.progress,
+            "stage": STAGE_READ,
+            "status": "running",
+            "documents_processed": len(documents),
+            "chunks_ready": len(session.chunks),
+        }
+        if manager is not None:
+            manager.save(session)
+        save_status(
+            storage,
+            opportunity_id,
+            status="running",
+            stage=STAGE_READ,
+            research_session_id=session.session_id,
+            research_expires_at=session.expires_at,
+            research_progress=json.dumps(session.progress),
+        )
+
     fingerprint = _fingerprint(discovery.text, documents)
     if not force:
         cached = store.cached_result(storage, opportunity_id, fingerprint)
         if cached is not None:
             save_status(
-                storage, opportunity_id, status="ready", stage=STAGE_DONE
+                storage,
+                opportunity_id,
+                status="ready",
+                stage=STAGE_DONE,
+                research_session_id=session.session_id if session else None,
+                research_expires_at=session.expires_at if session else None,
+                research_progress=json.dumps(session.progress) if session else None,
             )
             cached["cached"] = True
             cached["documents"] = documents
+            if session is not None:
+                cached["session_id"] = session.session_id
+                cached["session_expires_at"] = session.expires_at
             return cached
 
-    save_status(storage, opportunity_id, status="running", stage=STAGE_ANALYZE)
-    sources: list[SourcePage] = [("Tender page", 1, discovery.text)]
+    _check_cancelled(cancel_event)
+    save_status(
+        storage,
+        opportunity_id,
+        status="running",
+        stage=STAGE_ANALYZE,
+        research_session_id=session.session_id if session else None,
+        research_expires_at=session.expires_at if session else None,
+        research_progress=json.dumps(session.progress) if session else None,
+    )
+    sources: list[SourcePage] = list(evidence_pages) or [
+        ("Tender page", 1, discovery.text)
+    ]
     for document in documents:
         for page in document["pages"]:
             sources.append((document["name"], page["page"], page["text"]))
 
-    source_url_map = {"Tender page": discovery.final_url or discovery.source_url}
+    source_url_map: dict[str, str] = dict(page_source_urls) or {
+        "Tender page": discovery.final_url or discovery.source_url
+    }
     for document in documents:
         source_url_map[document["name"]] = document["url"]
     result, answer = analyze_sources(
@@ -421,10 +593,12 @@ def analyze_opportunity(
         )
 
     sources_block = {
-        "page_text": discovery.text,
+        # New on-demand sessions keep text only in the ephemeral store.
+        "page_text": None if temporary else discovery.text,
         "page_url": discovery.final_url,
         "fields": [list(pair) for pair in discovery.fields],
-        "notes": discovery.notes,
+        "notes": [*discovery.notes, *research_notes],
+        "research": research.progress,
         "documents": [
             {
                 "name": document["name"],
@@ -443,6 +617,15 @@ def analyze_opportunity(
             for document in documents
         ],
     }
+    if temporary and session is not None:
+        session.progress = {
+            **session.progress,
+            "stage": STAGE_DONE,
+            "status": "ready",
+            "documents_processed": len(documents),
+        }
+        if manager is not None:
+            manager.save(session)
     store.save_result(
         storage,
         opportunity_id,
@@ -451,6 +634,9 @@ def analyze_opportunity(
         sources=sources_block,
         provider=result.provider,
         model=result.model,
+        research_session_id=session.session_id if session else None,
+        research_expires_at=session.expires_at if session else None,
+        research_progress=json.dumps(session.progress) if session else None,
     )
 
     return {
@@ -462,13 +648,22 @@ def analyze_opportunity(
         "page_url": discovery.final_url,
         "summary": result.fields.get("summary", {}).get("value") or NOT_FOUND,
         "fields": result.fields,
-        "notes": [*discovery.notes, *result.notes],
+        "notes": [*discovery.notes, *research_notes, *result.notes],
         "documents": documents,
         "provider": result.provider,
         "model": result.model,
         "fingerprint": fingerprint,
+        "session_id": session.session_id if session else None,
+        "session_expires_at": session.expires_at if session else None,
+        "research": research.progress,
         "analyzed_at": utc_now_iso(),
     }
+
+
+EXPIRED_ANSWER = (
+    "This analysis session has expired. Click Analyze again to rebuild the "
+    "temporary knowledge base before asking questions."
+)
 
 
 def tender_chat(
@@ -480,38 +675,93 @@ def tender_chat(
     embedding_transport: Any = None,
     history_limit: int = 20,
     user_id: str | None = None,
+    session_manager: Any = None,
 ) -> dict[str, Any]:
-    """Answer one question about a tender from its stored pages and chunks."""
-    sources = store.stored_sources(storage, opportunity_id)
-    page_texts = store.page_texts_from_documents(storage, opportunity_id)
-    page_text = str(sources.get("page_text") or "")
-    if page_text:
-        page_texts.insert(0, ("Tender page", 1, page_text))
-    source_urls = store.document_source_urls(storage, opportunity_id)
-    if sources.get("page_url"):
-        source_urls["Tender page"] = str(sources["page_url"])
-
-    chunk_reader = getattr(storage, "get_tender_document_chunks", None)
-    stored_chunks: list[Chunk] = []
-    if chunk_reader is not None:
-        for row in chunk_reader(opportunity_id):
-            embedding = row.get("embedding")
-            if isinstance(embedding, str):
-                try:
-                    embedding = json.loads(embedding)
-                except ValueError:
-                    embedding = None
-            stored_chunks.append(
-                Chunk(
-                    document=str(row.get("document_name") or ""),
-                    page=int(row.get("page") or 1),
-                    text=str(row.get("text") or ""),
-                    source_url=row.get("source_url"),
-                    embedding=embedding if isinstance(embedding, list) else None,
-                )
+    """Answer one question from the active session or a legacy analysis."""
+    analysis_row = storage.get_tender_analysis(opportunity_id) or {}
+    manager = session_manager or default_session_manager()
+    session: ResearchSession | None = None
+    session_status: str | None = None
+    session_id = analysis_row.get("research_session_id")
+    if session_id:
+        try:
+            session = manager.load_strict(session_id, opportunity_id=opportunity_id)
+        except SessionExpiredError:
+            session_status = "expired"
+            storage.upsert_tender_analysis(
+                opportunity_id,
+                status="expired",
+                stage="expired",
+                error_message="research session expired",
+                research_progress=json.dumps({"status": "expired"}),
             )
-    if stored_chunks and page_text:
-        stored_chunks.extend(build_chunks([("Tender page", 1, page_text)]))
+        except LookupError:
+            session_status = "missing"
+
+    page_texts: list[tuple[str, int, str]] = []
+    source_urls: dict[str, str] = {}
+    stored_chunks: list[Chunk] = []
+
+    if session is not None:
+        for item in session.pages:
+            name = str(item.get("document") or "")
+            if not name:
+                continue
+            page_texts.append(
+                (name, int(item.get("page") or 1), str(item.get("text") or ""))
+            )
+            if item.get("source_url"):
+                source_urls[name] = str(item["source_url"])
+        if session.page_text and not any(name == "Tender page" for name, _, _ in page_texts):
+            page_texts.insert(0, ("Tender page", 1, str(session.page_text)))
+        stored_chunks = [
+            Chunk(
+                document=chunk.document,
+                page=chunk.page,
+                text=chunk.text,
+                source_url=chunk.source_url,
+                embedding=chunk.embedding,
+            )
+            for chunk in session.chunks
+        ]
+        for document in session.documents:
+            name = str(document.get("name") or "")
+            url = document.get("url")
+            if name and url:
+                source_urls.setdefault(name, str(url))
+        if session.page_url:
+            source_urls["Tender page"] = str(session.page_url)
+        manager.save(session)
+    elif session_status is None:
+        sources = store.stored_sources(storage, opportunity_id)
+        page_texts = store.page_texts_from_documents(storage, opportunity_id)
+        page_text = str(sources.get("page_text") or "")
+        if page_text:
+            page_texts.insert(0, ("Tender page", 1, page_text))
+        source_urls = store.document_source_urls(storage, opportunity_id)
+        if sources.get("page_url"):
+            source_urls["Tender page"] = str(sources["page_url"])
+
+        chunk_reader = getattr(storage, "get_tender_document_chunks", None)
+        if chunk_reader is not None:
+            for row in chunk_reader(opportunity_id):
+                embedding = row.get("embedding")
+                if isinstance(embedding, str):
+                    try:
+                        embedding = json.loads(embedding)
+                    except ValueError:
+                        embedding = None
+                stored_chunks.append(
+                    Chunk(
+                        document=str(row.get("document_name") or ""),
+                        page=int(row.get("page") or 1),
+                        text=str(row.get("text") or ""),
+                        source_url=row.get("source_url"),
+                        embedding=embedding if isinstance(embedding, list) else None,
+                    )
+                )
+        if stored_chunks and page_text:
+            stored_chunks.extend(build_chunks([("Tender page", 1, page_text)]))
 
     prior_history = storage.list_tender_chat_messages(
         opportunity_id, limit=history_limit, user_id=user_id
@@ -520,7 +770,15 @@ def tender_chat(
         opportunity_id, role="user", message=question, citations=None,
         created_at=utc_now_iso(), user_id=user_id,
     )
-    if not page_texts and not stored_chunks:
+    if session_status in ("expired", "missing"):
+        result = {
+            "answer": EXPIRED_ANSWER,
+            "citations": [],
+            "retrieved": [],
+            "reason": f"research session {session_status}",
+            "session_status": session_status,
+        }
+    elif not page_texts and not stored_chunks:
         result = {
             "answer": NOT_FOUND,
             "citations": [],
@@ -537,6 +795,26 @@ def tender_chat(
             embedding_transport=embedding_transport,
             history=prior_history,
         )
+        # Link each citation to the stored file when the name matches a
+        # document row, so the UI can open the stored copy as well.
+        document_ids: dict[str, int] = {}
+        for row in storage.get_documents(opportunity_id):
+            doc_id = row.get("id")
+            if doc_id is None:
+                continue
+            for key in ("filename", "discovered_label", "url"):
+                name = row.get(key)
+                if name:
+                    document_ids.setdefault(str(name), int(doc_id))
+        for citation in result.get("citations") or []:
+            if not isinstance(citation, dict):
+                continue
+            doc_id = document_ids.get(str(citation.get("document") or ""))
+            if doc_id is not None:
+                citation["document_id"] = doc_id
+        if session is not None:
+            result["session_id"] = session.session_id
+            result["session_expires_at"] = session.expires_at
 
     storage.add_tender_chat_message(
         opportunity_id,

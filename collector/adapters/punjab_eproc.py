@@ -37,7 +37,9 @@ Offline mode reads ``punjab_eproc_listing*.html`` fixtures instead.
 
 from __future__ import annotations
 
+import html as html_lib
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -45,6 +47,7 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urljoin
+from uuid import uuid4
 
 from bs4 import BeautifulSoup, Tag
 from dateutil import parser as date_parser
@@ -195,6 +198,64 @@ def chrome_fetch_fallback(url: str, timeout: float = 60.0) -> str | None:
     return html
 
 
+def chrome_postback_fallback(
+    url: str, html: str, overrides: dict[str, str], timeout: float = 60.0
+) -> str | None:
+    """Submit a WebForms POST with Chrome when requests TLS fails.
+
+    Builds a temporary local page containing every field of the source
+    page's form (including the large ``__VIEWSTATE``) plus ``overrides``
+    (``__EVENTTARGET``), auto-submits it and returns the rendered DOM.
+    Only called after the polite direct POST failed for this host.
+    """
+    soup = BeautifulSoup(html, "lxml")
+    form = soup.find("form")
+    if form is None:
+        return None
+    fields: dict[str, str] = {}
+    for inp in form.find_all("input"):
+        name = inp.get("name")
+        if not name:
+            continue
+        kind = (inp.get("type") or "text").lower()
+        if kind in ("submit", "button", "image", "reset", "file"):
+            continue
+        if kind in ("checkbox", "radio") and not inp.has_attr("checked"):
+            continue
+        fields[name] = inp.get("value") or ""
+    for select in form.find_all("select"):
+        name = select.get("name")
+        if not name:
+            continue
+        option = select.find("option", selected=True) or select.find("option")
+        if option is not None:
+            fields[name] = option.get("value") or ""
+    fields.update(overrides)
+    inputs = "".join(
+        '<input type="hidden" name="'
+        + html_lib.escape(key, quote=True)
+        + '" value="'
+        + html_lib.escape(value, quote=True)
+        + '">'
+        for key, value in fields.items()
+    )
+    page = (
+        "<!doctype html><html><body>"
+        f'<form method="POST" action="{html_lib.escape(url, quote=True)}">'
+        f"{inputs}</form>"
+        "<script>document.forms[0].submit();</script>"
+        "</body></html>"
+    )
+    path = Path(tempfile.gettempdir()) / (
+        f"tenderscout-postback-{os.getpid()}-{uuid4().hex}.html"
+    )
+    try:
+        path.write_text(page, encoding="utf-8")
+        return chrome_fetch_fallback(path.as_uri(), timeout=timeout)
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def _webforms_state(html: str) -> dict[str, str] | None:
     """Captured WebForms state fields from one response's HTML.
 
@@ -265,6 +326,7 @@ class PunjabEprocAdapter(SourceAdapter):
 
     source_name = SOURCE_NAME
     base_url = BASE_URL
+    source_key = "PUNJAB_EPROC"
 
     # ------------------------------------------------------------------
     # fetching
@@ -291,18 +353,27 @@ class PunjabEprocAdapter(SourceAdapter):
                 )
             return listings
 
+        self.last_warning = None
         listings: list[RawListing] = []
         seen_ids: set[str] = set()
+        pager_failed = False
         url = f"{self.base_url}{LISTING_PATH}"
         html = self._fetch_html(url)
         state = _webforms_state(html)
         rows = self._parse_listing_page(html)
         if not rows:
-            return listings
+            raise RuntimeError(
+                "Punjab eProcurement listing parsed 0 rows "
+                f"({len(html)} bytes received): Telerik grid missing, "
+                "empty or blocked - refusing to report a silent empty result."
+            )
         seen_ids.update(raw.external_id for raw in rows)
         listings.extend(rows)
 
-        for page in range(2, MAX_LISTING_PAGES + 1):
+        cap = self.page_cap(MAX_LISTING_PAGES)
+        no_open_pages = 0
+        k = self.adaptive_k()
+        for page in range(2, cap + 1):
             target = _pager_target(html, page)
             if not target or state is None:
                 break  # single-page site or no usable pager
@@ -313,8 +384,10 @@ class PunjabEprocAdapter(SourceAdapter):
                 html = self._post_forms(
                     url,
                     {"__EVENTTARGET": target, "__EVENTARGUMENT": "", **state},
+                    html,
                 )
             except Exception as exc:  # noqa: BLE001 - bounded walk
+                pager_failed = True
                 logger.warning(
                     "Punjab pager postback failed on page %d (%r); "
                     "keeping the %d listings collected so far",
@@ -331,6 +404,27 @@ class PunjabEprocAdapter(SourceAdapter):
             seen_ids.update(raw.external_id for raw in rows)
             listings.extend(rows)
             state = _webforms_state(html)  # the next POST needs the new state
+            has_open = any(
+                (deadline := _parse_date((raw.raw_data or {}).get("closing_text")))
+                is not None
+                and deadline.date() >= datetime.now(_KARACHI_TZ).date()
+                for raw in rows
+            )
+            no_open_pages = 0 if has_open else no_open_pages + 1
+            if no_open_pages >= k:
+                break
+        has_any_open = any(
+            (deadline := _parse_date((raw.raw_data or {}).get("closing_text")))
+            is not None
+            and deadline.date() >= datetime.now(_KARACHI_TZ).date()
+            for raw in listings
+        )
+        if listings and not has_any_open:
+            self.last_warning = (
+                f"Punjab eProcurement: all {len(listings)} listing rows read "
+                "are past their closing date; 0 open tenders"
+                + (" (pager postback failed, later pages unread)" if pager_failed else "")
+            )
         return listings
 
     # ------------------------------------------------------------------
@@ -366,11 +460,37 @@ class PunjabEprocAdapter(SourceAdapter):
                 raise RuntimeError(
                     f"both direct fetch and chrome fallback failed for {url}"
                 ) from direct_error
+            self._browser_only_host = True
             return html
 
-    def _post_forms(self, url: str, fields: dict[str, str]) -> str:
-        """POST the WebForms ``fields`` to ``url`` politely."""
-        return self.http.post(url, data=fields).text
+    def _post_forms(
+        self, url: str, fields: dict[str, str], html: str | None = None
+    ) -> str:
+        """POST the WebForms ``fields`` to ``url`` politely.
+
+        When the direct TLS transport fails (this host requires Chrome),
+        render the same POST through Chrome's form submission.
+        """
+        direct_error: Exception | None = None
+        if not getattr(self, "_browser_only_host", False):
+            try:
+                return self.http.post(url, data=fields).text
+            except Exception as exc:  # noqa: BLE001
+                direct_error = exc
+                logger.warning(
+                    "direct pager POST failed for %s (%r); trying chrome headless",
+                    url,
+                    exc,
+                )
+        if html is not None:
+            dom = chrome_postback_fallback(url, html, fields)
+            if dom is not None:
+                return dom
+        if direct_error is not None:
+            raise RuntimeError(
+                f"both direct pager POST and chrome fallback failed for {url}"
+            ) from direct_error
+        raise RuntimeError(f"chrome pager POST fallback failed for {url}")
 
     # ------------------------------------------------------------------
     # listing-page parsing

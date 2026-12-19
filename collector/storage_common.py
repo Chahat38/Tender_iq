@@ -22,6 +22,22 @@ from models import NormalizedOpportunity
 #: storage backends compare identity consistently.
 NULL_DEADLINE_FILTER = object()
 
+#: Lifecycle of the background detail/document/summary worker. Stored on
+#: ``opportunities.status``; ``parsed``/``embedded`` are done and are only
+#: re-queued when the source ``content_hash`` changes or a user raises the
+#: priority. ``failed`` needs an explicit retry (see ``requeue_failed``).
+PROCESSING_STATUSES = (
+    "pending",
+    "scraping",
+    "parsed",
+    "embedded",
+    "failed",
+)
+
+#: Per-document processing state. One failed document leaves the tender
+#: itself ready with a partial summary; it does not fail the whole job.
+DOCUMENT_PROCESSING_STATUSES = ("pending", "ok", "failed")
+
 #: Opportunity fields compared for change detection (source_url and the
 #: identity fields are deliberately excluded -- source_url is never
 #: overwritten, and GET-style date-window filters never drop undated
@@ -35,11 +51,29 @@ TRACKED_FIELDS = (
     "location",
     "province",
     "sector",
+    "sector_source",
+    "sector_confidence",
     "department",
     "category",
     "procurement_type",
     "reference_number",
 )
+
+
+def document_kind_for_url(url: str) -> str:
+    """Classify a collected document link by the portal's own URL shape.
+
+    Kinds: ``viewer_page`` (an embedded document viewer), ``bidding_document``
+    (the bid/RFP document set) or ``notice`` (the published notice / advert
+    PDF). Unknown links default to ``notice`` because they are listed as
+    tender notices.
+    """
+    text = (url or "").lower()
+    if "pa.epads.gov.pk" in text or "/viewer" in text:
+        return "viewer_page"
+    if "/sbd" in text or "/bidding" in text or "/rfp" in text:
+        return "bidding_document"
+    return "notice"
 
 
 def utc_now_iso() -> str:

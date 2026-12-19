@@ -55,6 +55,23 @@ class AnalysisSettings:
     lock_seconds: int = 900
     #: Hosts always allowed besides the tender's own source family.
     extra_allowed_hosts: tuple[str, ...] = ()
+    #: Ephemeral research session lifetime after the last activity.
+    session_ttl_seconds: int = 3600
+    #: Maximum Gemini tool-calling rounds for one tender research run.
+    research_steps: int = 4
+    #: Maximum extra relevant HTML pages fetched by the research agent.
+    research_pages: int = 5
+    #: Resolve every fetched host and reject private addresses. Real HTTP
+    #: clients only; offline test doubles are never DNS-resolved.
+    ssrf_dns_checks: bool = True
+    #: Turn on the controlled tool-calling research loop. The API enables
+    #: this by default; direct pipeline callers can keep the deterministic
+    #: discovery path for offline compatibility.
+    research_agent: bool = False
+    #: Maximum characters of one tool result returned to the model.
+    research_tool_chars: int = 12_000
+    #: Maximum tool calls executed per model turn, a cost/runaway guard.
+    research_max_calls_per_step: int = 4
 
     @classmethod
     def from_env(cls) -> AnalysisSettings:
@@ -79,5 +96,22 @@ class AnalysisSettings:
             lock_seconds=_env_int("TENDERSCOUT_ANALYSIS_LOCK_SECONDS", 900),
             extra_allowed_hosts=tuple(
                 host.strip().lower() for host in extra.split(",") if host.strip()
+            ),
+            session_ttl_seconds=max(
+                60, _env_int("TENDERSCOUT_SESSION_TTL_SECONDS", 3600)
+            ),
+            research_steps=max(
+                1, min(8, _env_int("TENDERSCOUT_RESEARCH_STEPS", 4))
+            ),
+            research_pages=max(
+                0, min(20, _env_int("TENDERSCOUT_RESEARCH_PAGES", 5))
+            ),
+            ssrf_dns_checks=_env_bool("TENDERSCOUT_ANALYSIS_DNS_CHECK", True),
+            research_agent=_env_bool("TENDERSCOUT_RESEARCH_AGENT", False),
+            research_tool_chars=max(
+                1_000, _env_int("TENDERSCOUT_RESEARCH_TOOL_CHARS", 12_000)
+            ),
+            research_max_calls_per_step=max(
+                1, min(12, _env_int("TENDERSCOUT_RESEARCH_MAX_CALLS", 4))
             ),
         )

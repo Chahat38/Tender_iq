@@ -38,6 +38,41 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 from adapters.ajk_ppra import AjkPpraAdapter  # noqa: E402
 from adapters.epads import EpadsAdapter  # noqa: E402
+
+
+class _EpadsJurisdiction(EpadsAdapter):
+    """Base for EPADS jurisdiction listings (non-federal)."""
+
+    source_key = ""
+
+
+class EpadsSindhAdapter(_EpadsJurisdiction):
+    source_name = "EPADS Sindh"
+    source_key = "EPADS_SINDH"
+    jurisdiction = "sindh"
+    province = "Sindh"
+
+
+class EpadsKpAdapter(_EpadsJurisdiction):
+    source_name = "EPADS KP"
+    source_key = "EPADS_KP"
+    jurisdiction = "kp"
+    province = "Khyber Pakhtunkhwa"
+
+
+class EpadsGbAdapter(_EpadsJurisdiction):
+    source_name = "EPADS GB"
+    source_key = "EPADS_GB"
+    jurisdiction = "gb"
+    province = "Gilgit-Baltistan"
+
+
+class EpadsAjkAdapter(_EpadsJurisdiction):
+    source_name = "EPADS AJK"
+    source_key = "EPADS_AJK"
+    jurisdiction = "ajk"
+    province = "Azad Jammu and Kashmir"
+
 from adapters.gb_ppra import GbPpraAdapter  # noqa: E402
 from adapters.kppra import KppraActiveTendersAdapter  # noqa: E402
 from adapters.ndma import NdmaAdapter  # noqa: E402
@@ -68,6 +103,10 @@ ADAPTERS = {
     "ppra_epms": PPRAEpmsAdapter,
     "kppra_active_tenders": KppraActiveTendersAdapter,
     "epads": EpadsAdapter,
+    "epads_sindh": EpadsSindhAdapter,
+    "epads_kp": EpadsKpAdapter,
+    "epads_gb": EpadsGbAdapter,
+    "epads_ajk": EpadsAjkAdapter,
     "ajk_ppra": AjkPpraAdapter,
     "gb_ppra": GbPpraAdapter,
     "pakrail": PakrailAdapter,
@@ -255,6 +294,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="fill city/province/sector/department on already-stored "
         "opportunities from their existing text, then exit",
     )
+    parser.add_argument(
+        "--coverage-report",
+        action="store_true",
+        help="per source: touched/listed counts on the site (last run) vs "
+        "stored open/expired/new/updated and any error, then exit",
+    )
     args = parser.parse_args(argv)
     if args.search is not None and args.rebuild_index:
         parser.error("--search and --rebuild-index are mutually exclusive")
@@ -268,12 +313,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--prune-only": args.prune_only,
         "--backfill-taxonomy": args.backfill_taxonomy,
         "--reclassify-sector": args.reclassify_sector,
+        "--coverage-report": args.coverage_report,
     }
     if sum(bool(value) for value in exclusive.values()) > 1:
         parser.error(
             "--dedup-only, --documents, --extract, --analyze-only, --match-user, "
-            "--alerts-only, --prune-only, --backfill-taxonomy and "
-            "--reclassify-sector are mutually exclusive"
+            "--alerts-only, --prune-only, --backfill-taxonomy, "
+            "--reclassify-sector and --coverage-report are mutually exclusive"
         )
     if any(exclusive.values()) and (
         args.search is not None or args.rebuild_index
@@ -425,6 +471,42 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             storage.close()
 
+    # ------------------- coverage report (standalone) -------------------
+    if args.coverage_report:
+        try:
+            sources = storage.list_sources()
+            print(
+                f"{'Source':<36} {'SiteListed':>10} {'Stored':>7} "
+                f"{'Open':>5} {'Expired':>7} {'New':>4} {'Updated':>7} "
+                "Last run / note"
+            )
+            for row in sources:
+                name = str(row.get("name") or "?")
+                stored = int(row.get("opportunity_count") or 0)
+                open_count = int(row.get("open_count") or 0)
+                expired = int(row.get("expired_count") or 0)
+                listed = row.get("last_found")
+                new = int(row.get("last_new") or 0)
+                updated = int(row.get("last_updated") or 0)
+                last_run = row.get("last_crawled_at") or "never"
+                error = row.get("last_error")
+                failures = int(row.get("consecutive_failures") or 0)
+                note = f"{last_run}"
+                if failures:
+                    note += f" failures={failures}"
+                if error:
+                    note += f" error={str(error).splitlines()[0][:90]}"
+                if listed is None:
+                    note = "never crawled; " + note
+                print(
+                    f"{name[:36]:<36} {str(listed if listed is not None else '-'):>10} "
+                    f"{stored:>7} {open_count:>5} {expired:>7} {new:>4} "
+                    f"{updated:>7} {note}"
+                )
+            return 0
+        finally:
+            storage.close()
+
     # ------------------- collection mode (Stage 1-3) --------------------
     if args.dedup_only:
         try:
@@ -496,26 +578,24 @@ def main(argv: list[str] | None = None) -> int:
 
     # ------------------- expired cleanup (standalone) -------------------
     if args.prune_only:
-        if not isinstance(storage, Storage):
-            print(
-                "error: --prune-only runs against the SQLite database "
-                "only (unset DATABASE_URL or pass --db)",
-                file=sys.stderr,
-            )
-            storage.close()
-            return 2
         try:
             removed = storage.prune_expired()
-            indexed = 0
-            try:
-                indexed = SearchIndex(storage).rebuild()
-            except (RuntimeError, sqlite3.DatabaseError) as exc:
-                print(f"warning: could not rebuild the search index ({exc})")
-            print(
-                "Prune:     "
-                f"deleted {removed} expired opportunity(s); "
-                f"index rebuilt ({indexed} row(s))."
-            )
+            if isinstance(storage, Storage):
+                indexed = 0
+                try:
+                    indexed = SearchIndex(storage).rebuild()
+                except (RuntimeError, sqlite3.DatabaseError) as exc:
+                    print(f"warning: could not rebuild the search index ({exc})")
+                print(
+                    "Prune:     "
+                    f"deleted {removed} expired opportunity(s); "
+                    f"index rebuilt ({indexed} row(s))."
+                )
+            else:
+                print(
+                    "Prune:     "
+                    f"deleted {removed} expired opportunity(s) (Postgres)."
+                )
             return 0
         finally:
             storage.close()

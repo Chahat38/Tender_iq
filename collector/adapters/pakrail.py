@@ -38,7 +38,7 @@ from dateutil import parser as date_parser
 from dateutil.tz import gettz
 from models import NormalizedOpportunity, RawListing
 
-from .base import FIXTURES_DIR, SourceAdapter
+from .base import FIXTURES_DIR, SourceAdapter, deadline_is_open
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +96,7 @@ class PakrailAdapter(SourceAdapter):
 
     source_name = SOURCE_NAME
     base_url = BASE_URL
+    source_key = "PAKRAIL"
 
     # ------------------------------------------------------------------
     # fetching
@@ -122,16 +123,26 @@ class PakrailAdapter(SourceAdapter):
             return listings
 
         listings = []
+        today = datetime.now(_KARACHI_TZ).date()
+        k = self.adaptive_k()
+        cap = self.page_cap(MAX_LISTING_PAGES)
+        no_open_pages = 0
         first = self._fetch_and_parse()
         if not first:
             return listings
         listings.extend(first)
-        for page in range(2, MAX_LISTING_PAGES + 1):
+        no_open_pages = 0 if self._rows_have_open(first, today) else 1
+        for page in range(2, cap + 1):
+            if no_open_pages >= k:
+                break
             html = self.get_html(f"{self.base_url}{LISTING_PATH}?pno={page}")
             rows = self._parse_listing_page(html)
             if not rows:
                 break
             listings.extend(rows)
+            no_open_pages = (
+                0 if self._rows_have_open(rows, today) else no_open_pages + 1
+            )
             if since is not None:
                 newest = max(
                     (self._row_opening_at(row) for row in rows),
@@ -140,6 +151,16 @@ class PakrailAdapter(SourceAdapter):
                 if newest is None or newest < since:
                     break
         return listings
+
+    @staticmethod
+    def _rows_have_open(rows: list[RawListing], today: datetime.date) -> bool:
+        """True when any row on the page closes today or later."""
+        return any(
+            deadline_is_open(
+                _parse_date((raw.raw_data or {}).get("closing_text")), today
+            )
+            for raw in rows
+        )
 
     def _fetch_and_parse(self) -> list[RawListing]:
         """Fetch the default first page and parse it."""

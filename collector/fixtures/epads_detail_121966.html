@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<!--
+  Offline fixture for the EPADS detail parser. Synthetic page shaped like
+  the live tender page verified 2026-10-06 (probe report EPADS #2, tender 233733):
+  server-rendered detail fields plus an embedded bidding-document viewer
+  on pa.epads.gov.pk. The viewer URL shape is the one recorded in var/probe/report.txt; the id is switched to a listing-fixture row so offline merge tests can run.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Procurement detail 121966 | EPADS</title>
+  <link rel="canonical" href="https://epads.gov.pk/opportunities/federal/procurements/121966" />
+</head>
+<body>
+  <nav>Navigation: Home | Open Opportunities | Tenders History</nav>
+  <main>
+    <h1>Procurement of office equipment for the federal secretariat</h1>
+
+    <dl>
+      <dt>Procurement Number</dt><dd>P121966</dd>
+      <dt>Procurement Authority</dt><dd>Ministry of Federal Education</dd>
+      <dt>Description</dt><dd>Supply and installation of office equipment including printers and workstations for the federal secretariat under the approved annual procurement plan.</dd>
+    </dl>
+
+    <table class="table">
+      <tbody>
+        <tr><th>Procurement Type</th><td>Goods</td></tr>
+        <tr><th>Method</th><td>Open Competitive Bidding</td></tr>
+      </tbody>
+    </table>
+
+    <h2>Bidding Documents</h2>
+    <p>The complete set of bidding documents is available in the viewer below.</p>
+    <iframe title="Standard Bidding Document"
+            src="https://pa.epads.gov.pk/procurement/goods/224366/sbd"
+            width="100%" height="600"></iframe>
+
+    <h2>Downloads</h2>
+    <a href="/opportunities/federal/procurements/121966/attachments/notice.pdf">Tender Notice (PDF)</a>
+  </main>
+  <footer>EPADS footer - not tender content</footer>
+</body>
+</html>

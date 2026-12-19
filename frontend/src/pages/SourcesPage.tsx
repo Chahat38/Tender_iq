@@ -62,10 +62,38 @@ function SourceCard({ source }: { source: Source }) {
       <div className="mt-3 grid grid-cols-2 gap-2 border-t border-slate-800 pt-3 text-xs text-slate-400">
         <div>
           <div className="text-[10px] uppercase tracking-wide text-slate-500">
-            Tenders
+            Stored
           </div>
           <div className="mt-0.5 font-mono text-sm text-slate-200">
             {source.opportunity_count.toLocaleString()}
+          </div>
+        </div>
+        <div>
+          <div className="text-[10px] uppercase tracking-wide text-slate-500">
+            Open / expired
+          </div>
+          <div className="mt-0.5 font-mono text-sm text-slate-200">
+            {(source.open_count ?? 0).toLocaleString()} /{" "}
+            {(source.expired_count ?? 0).toLocaleString()}
+          </div>
+        </div>
+        <div>
+          <div className="text-[10px] uppercase tracking-wide text-slate-500">
+            Last run found / new / updated
+          </div>
+          <div className="mt-0.5 font-mono text-sm text-slate-200">
+            {source.last_found ?? "-"} / {source.last_new ?? "-"} /{" "}
+            {source.last_updated ?? "-"}
+          </div>
+        </div>
+        <div>
+          <div className="text-[10px] uppercase tracking-wide text-slate-500">
+            Last run
+          </div>
+          <div className="mt-0.5">
+            {source.last_crawled_at
+              ? formatDateTime(source.last_crawled_at)
+              : "Never"}
           </div>
         </div>
         <div>
@@ -78,6 +106,14 @@ function SourceCard({ source }: { source: Source }) {
               : "No successful crawl"}
           </div>
         </div>
+        <div>
+          <div className="text-[10px] uppercase tracking-wide text-slate-500">
+            Consecutive failures
+          </div>
+          <div className="mt-0.5 font-mono text-sm text-slate-200">
+            {source.consecutive_failures ?? 0}
+          </div>
+        </div>
       </div>
       {source.crawl_frequency ? (
         <p className="mt-2 text-[11px] text-slate-500">
@@ -86,7 +122,7 @@ function SourceCard({ source }: { source: Source }) {
       ) : null}
       {source.last_error ? (
         <p className="mt-2 text-[11px] text-rose-300/80">
-          The last crawl did not finish. It will try again on the next run.
+          The last crawl did not finish: {source.last_error.split("\n")[0]}
         </p>
       ) : null}
     </div>

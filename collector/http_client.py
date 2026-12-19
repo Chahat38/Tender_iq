@@ -235,6 +235,15 @@ class PoliteClient:
                 self.sleep_func(remaining)
         self._last_request_at = time.monotonic()
 
+    def post(self, url: str, **kwargs: Any) -> requests.Response:
+        """POST ``url`` politely (same robots gate, delay and retry policy).
+
+        Used for ASP.NET WebForms pager postbacks. robots.txt is checked
+        for the URL path exactly as for GET; retries and backoff are
+        identical to :meth:`get`.
+        """
+        return self._request("POST", url, **kwargs)
+
     def get(self, url: str, **kwargs: Any) -> requests.Response:
         """GET ``url`` politely.
 
@@ -247,6 +256,12 @@ class PoliteClient:
         re-raises the original exception. TLS failures abort at once.
         Other responses (including 4xx) are returned as-is.
         """
+        return self._request("GET", url, **kwargs)
+
+    def _request(
+        self, method: str, url: str, **kwargs: Any
+    ) -> requests.Response:
+        """Shared polite fetch loop for GET and POST."""
         self._ensure_allowed(url)
         timeout = kwargs.pop("timeout", self.timeout)
         last_response: requests.Response | None = None
@@ -254,7 +269,8 @@ class PoliteClient:
         for attempt in range(1, self.max_attempts + 1):
             self._respect_delay()
             try:
-                response = self.session.get(url, timeout=timeout, **kwargs)
+                caller = getattr(self.session, method.lower())
+                response = caller(url, timeout=timeout, **kwargs)
             except requests.exceptions.SSLError:
                 # Incomplete/mismatched certificate chains and other TLS
                 # problems are server configuration issues; retrying only
@@ -274,7 +290,8 @@ class PoliteClient:
             if attempt < self.max_attempts:
                 backoff = self.backoff_base ** (attempt - 1)
                 logger.warning(
-                    "GET %s failed (%s) on attempt %d/%d; retrying in %.1fs",
+                    "%s %s failed (%s) on attempt %d/%d; retrying in %.1fs",
+                    method,
                     url,
                     reason,
                     attempt,

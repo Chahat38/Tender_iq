@@ -192,9 +192,14 @@ class TestComplianceCheckScript:
 
     def test_offline_check_passes_registered_source(self, storage, script) -> None:
         report, exit_code = script.check(storage, offline=True)
-        assert exit_code == 0
+        # PIA and PTCL stay disabled permanently (robots.txt forbids), so the
+        # overall check exits non-zero while every active source passes.
+        assert exit_code == 1
         assert any(line.startswith("PASS") for line in report)
         assert any("PPRA EPMS" in line for line in report)
+        disabled = [line for line in report if "PIA Tenders" in line or "PTCL Tenders" in line]
+        assert len(disabled) == 2
+        assert all(line.startswith("FAIL") and "inactive" in line for line in disabled)
 
     def test_offline_check_fails_unresearched_source(
         self, storage, script, monkeypatch
@@ -222,7 +227,7 @@ class TestComplianceCheckScript:
         report, exit_code = script.check(
             storage, offline=True, client=ExplodingClient()
         )
-        assert exit_code == 0
+        assert exit_code == 1  # disabled PIA/PTCL fail the gate
         assert len(report) == len(SOURCE_REGISTRY)
 
     def test_unknown_key_fails_loudly(self, storage, script) -> None:

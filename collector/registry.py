@@ -37,7 +37,7 @@ class SourceSpec:
     #: (see docs/SOURCES.md notes in DECISIONS.md).
     terms_checked: bool = False
     requires_authentication: bool = False
-    crawl_frequency: str = "every 6h"
+    crawl_frequency: str = "every 5h"
     #: "government" for a public procurement authority/portal, or
     #: "corporate" for a state-owned commercial enterprise that publishes
     #: its own tender page (PIA, PTCL, Pakistan Railways, POF). Drives the
@@ -61,7 +61,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         # forbidding automated access found.
         terms_checked=True,
         requires_authentication=False,
-        crawl_frequency="every 6h",
+        crawl_frequency="every 5h",
     ),
     "kppra_active_tenders": SourceSpec(
         key="kppra_active_tenders",
@@ -75,7 +75,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         # automated access; per-tender search URL verified by hand.
         terms_checked=True,
         requires_authentication=False,
-        crawl_frequency="every 6h",
+        crawl_frequency="every 5h",
     ),
     "epads": SourceSpec(
         key="epads",
@@ -89,7 +89,49 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         # with public pages and no stated anti-automation terms.
         terms_checked=True,
         requires_authentication=False,
-        crawl_frequency="every 6h",
+        crawl_frequency="every 5h",
+    ),
+    "epads_sindh": SourceSpec(
+        key="epads_sindh",
+        source_name="EPADS Sindh",
+        base_url="https://epads.gov.pk",
+        adapter_type="EpadsSindhAdapter",
+        active=True,
+        # Same public EPADS site, jurisdiction=sindh (session cookie set by
+        # the public jurisdiction selector; no login or CAPTCHA).
+        terms_checked=True,
+        requires_authentication=False,
+        crawl_frequency="every 5h",
+    ),
+    "epads_kp": SourceSpec(
+        key="epads_kp",
+        source_name="EPADS KP",
+        base_url="https://epads.gov.pk",
+        adapter_type="EpadsKpAdapter",
+        active=True,
+        terms_checked=True,
+        requires_authentication=False,
+        crawl_frequency="every 5h",
+    ),
+    "epads_gb": SourceSpec(
+        key="epads_gb",
+        source_name="EPADS GB",
+        base_url="https://epads.gov.pk",
+        adapter_type="EpadsGbAdapter",
+        active=True,
+        terms_checked=True,
+        requires_authentication=False,
+        crawl_frequency="every 5h",
+    ),
+    "epads_ajk": SourceSpec(
+        key="epads_ajk",
+        source_name="EPADS AJK",
+        base_url="https://epads.gov.pk",
+        adapter_type="EpadsAjkAdapter",
+        active=True,
+        terms_checked=True,
+        requires_authentication=False,
+        crawl_frequency="every 5h",
     ),
     "ajk_ppra": SourceSpec(
         key="ajk_ppra",
@@ -103,7 +145,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         # forbidding polite automated access found.
         terms_checked=True,
         requires_authentication=False,
-        crawl_frequency="every 6h",
+        crawl_frequency="every 5h",
     ),
     "pia": SourceSpec(
         key="pia",
@@ -111,14 +153,12 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         base_url="https://piac.com.pk",
         adapter_type="PiaAdapter",
         source_kind="corporate",
-        active=True,
-        # Research 2026-10: public /corporate/business-with-pia/tenders
-        # table, no login/CAPTCHA, no pagination; robots.txt is the
-        # stock Joomla file whose rules never touch the tenders path,
-        # PoliteClient robots gate passes (verified 2026-10-07).
+        # Disabled: robots.txt forbids automated crawling of the tenders
+        # path. Stays off permanently unless the site's rules change.
+        active=False,
         terms_checked=True,
         requires_authentication=False,
-        crawl_frequency="every 6h",
+        crawl_frequency="every 5h",
     ),
     "pakrail": SourceSpec(
         key="pakrail",
@@ -132,7 +172,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         # PoliteClient robots gate passes (verified 2026-10-07).
         terms_checked=True,
         requires_authentication=False,
-        crawl_frequency="every 6h",
+        crawl_frequency="every 5h",
     ),
     "gb_ppra": SourceSpec(
         key="gb_ppra",
@@ -146,7 +186,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         # forbidding polite automated access found.
         terms_checked=True,
         requires_authentication=False,
-        crawl_frequency="every 6h",
+        crawl_frequency="every 5h",
     ),
     "sindh_sppra": SourceSpec(
         key="sindh_sppra",
@@ -160,7 +200,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         # terms forbidding polite automated access found.
         terms_checked=True,
         requires_authentication=False,
-        crawl_frequency="every 6h",
+        crawl_frequency="every 5h",
     ),
     "punjab_eproc": SourceSpec(
         key="punjab_eproc",
@@ -178,7 +218,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         # bot UA and rate limits still apply to a rendered fetch.
         terms_checked=True,
         requires_authentication=False,
-        crawl_frequency="every 6h",
+        crawl_frequency="every 5h",
     ),
     "ptcl": SourceSpec(
         key="ptcl",
@@ -186,13 +226,12 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         base_url="https://ptcl.com.pk",
         adapter_type="PtclAdapter",
         source_kind="corporate",
-        active=True,
-        # Research 2026-10-25: public /Tenders accordion, no login or
-        # CAPTCHA; robots.txt is allow-all for the tenders path; detail
-        # pages expose the direct PDF. No anti-automation terms found.
+        # Disabled: robots.txt forbids automated crawling of the Tenders
+        # page. Stays off permanently unless the site's rules change.
+        active=False,
         terms_checked=True,
         requires_authentication=False,
-        crawl_frequency="daily",
+        crawl_frequency="every 5h",
     ),
     "ndma": SourceSpec(
         key="ndma",
@@ -206,7 +245,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         # found.
         terms_checked=True,
         requires_authentication=False,
-        crawl_frequency="daily",
+        crawl_frequency="every 5h",
     ),
     "pof": SourceSpec(
         key="pof",
@@ -225,7 +264,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         # or title names the factories.
         terms_checked=True,
         requires_authentication=False,
-        crawl_frequency="every 6h",
+        crawl_frequency="every 5h",
     ),
     "world_bank": SourceSpec(
         key="world_bank",
@@ -239,7 +278,7 @@ SOURCE_REGISTRY: dict[str, SourceSpec] = {
         # internal paths; no login or key. Contract awards are excluded.
         terms_checked=True,
         requires_authentication=False,
-        crawl_frequency="daily",
+        crawl_frequency="every 5h",
     ),
 }
 

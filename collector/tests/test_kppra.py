@@ -65,7 +65,7 @@ class TestListingParse:
         assert with_pdf, "fixture contains tender-PDF download links"
         href = with_pdf[0].raw_data["document_hrefs"][0]
         assert href.startswith(
-            "http://kppra.gov.pk/kppra/staff/force_download.php?file="
+            "https://kppra.gov.pk/staff/force_download.php?file="
         )
 
     def test_external_id_and_url_are_the_search_link(self, adapter) -> None:
@@ -75,16 +75,14 @@ class TestListingParse:
         first = listings[0]
         assert first.external_id == FIXTURE_FIRST["external_id"]
         assert first.url == (
-            "http://kppra.gov.pk/kppra/activetenders.php"
+            "https://kppra.gov.pk/activetenders"
             "?tender_ref=33282&search=Search"
         )
 
-    def test_page_url_uses_observed_pager_pattern(self) -> None:
-        assert PAGE_PATH_TEMPLATE.format(page=3) == (
-            "/kppra/activetenders.php/?&sort=&order=&&p=3"
-        )
+    def test_page_url_uses_current_listing_path(self) -> None:
+        assert PAGE_PATH_TEMPLATE == "/activetenders"
         assert REF_URL_TEMPLATE.format(ref="33282").endswith(
-            "tender_ref=33282&search=Search"
+            "/activetenders?tender_ref=33282&search=Search"
         )
 
     def test_missing_headers_raise(self, adapter) -> None:
@@ -92,8 +90,9 @@ class TestListingParse:
         with pytest.raises(ValueError, match="Unexpected KPPRA listing"):
             adapter._parse_listing_page(html)
 
-    def test_page_without_table_is_empty(self, adapter) -> None:
-        assert adapter._parse_listing_page("<html><body>maintenance</body></html>") == []
+    def test_page_without_table_raises_clear_error(self, adapter) -> None:
+        with pytest.raises(ValueError, match="no results table"):
+            adapter._parse_listing_page("<html><body>maintenance</body></html>")
 
 
 class TestNormalize:
@@ -108,7 +107,7 @@ class TestNormalize:
         assert normalized.external_id == "33282"
         assert normalized.reference_number == "33282"
         assert normalized.source_name == SOURCE_NAME
-        assert normalized.source_url.startswith("http://kppra.gov.pk/")
+        assert normalized.source_url.startswith("https://kppra.gov.pk/")
 
     def test_dates_are_karachi_midnight(self, normalized) -> None:
         assert normalized.published_at == datetime(2026, 10, 6, tzinfo=normalized.published_at.tzinfo)

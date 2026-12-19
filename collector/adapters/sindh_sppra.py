@@ -38,7 +38,7 @@ from dateutil import parser as date_parser
 from dateutil.tz import gettz
 from models import NormalizedOpportunity, RawListing
 
-from .base import FIXTURES_DIR, SourceAdapter
+from .base import FIXTURES_DIR, SourceAdapter, deadline_is_open
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +126,7 @@ class SindhSppraAdapter(SourceAdapter):
 
     source_name = SOURCE_NAME
     base_url = BASE_URL
+    source_key = "SINDH_SPPRA"
 
     # ------------------------------------------------------------------
     # fetching
@@ -152,13 +153,37 @@ class SindhSppraAdapter(SourceAdapter):
                 )
             return listings
 
+        self.last_warning = None
         listings = []
-        for page in range(1, MAX_LISTING_PAGES + 1):
+        saw_rows = False
+        no_open_pages = 0
+        k = self.adaptive_k()
+        cap = self.page_cap(MAX_LISTING_PAGES)
+        for page in range(1, cap + 1):
             html = self.get_html(f"{self.base_url}{self._page_path(page)}")
             rows = self._parse_listing_page(html)
             if not rows:
                 break
-            listings.extend(rows)
+            saw_rows = True
+            # Keep only tenders that are still open (closing date >= today);
+            # the 37k-row archive is sorted oldest-first in practice.
+            today = datetime.now(_KARACHI_TZ).date()
+            open_rows = [
+                raw
+                for raw in rows
+                if deadline_is_open(
+                    _parse_date((raw.raw_data or {}).get("close_date")), today
+                )
+            ]
+            listings.extend(open_rows)
+            no_open_pages = 0 if open_rows else no_open_pages + 1
+            if no_open_pages >= k:
+                break
+        if saw_rows and not listings:
+            self.last_warning = (
+                "SPPRA Sindh: newest listing rows are all past their closing "
+                "date (public archive newest dates are 2019); 0 open tenders"
+            )
         return listings
 
     @classmethod

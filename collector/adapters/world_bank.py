@@ -16,9 +16,10 @@ Verified 2026-10-25:
   deadline on or after today are collected, so the app does not present
   an award as an open tender.
 
-The API returns newest first.  We inspect the newest 300 notices (three
-100-row pages), which is enough to cover the current Pakistan pipeline
-without walking the full archive of ~10,000 historic awards.
+The API can sort by submission deadline descending.  We ask for that
+order and walk pages until a page has no future deadline left, so every
+currently open Pakistan notice is collected without walking the full
+archive of ~10,000 historic awards.
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ API_URL = "https://search.worldbank.org/api/v2/procnotices"
 OFFLINE_LISTING_GLOB = "worldbank_procnotices*.json"
 
 API_ROWS = 100
-MAX_API_PAGES = 3
+MAX_API_PAGES = 10
 
 _KARACHI_TZ = gettz("Asia/Karachi")
 if _KARACHI_TZ is None:  # pragma: no cover - environment issue
@@ -111,6 +112,7 @@ class WorldBankAdapter(SourceAdapter):
 
     source_name = SOURCE_NAME
     base_url = BASE_URL
+    source_key = "WORLD_BANK"
 
     def fetch_listings(self, since: datetime | None = None) -> list[RawListing]:
         if self.offline:
@@ -128,20 +130,39 @@ class WorldBankAdapter(SourceAdapter):
 
         listings: list[RawListing] = []
         today = datetime.now(_KARACHI_TZ).date()
-        for page in range(MAX_API_PAGES):
+        no_open_pages = 0
+        k = self.adaptive_k()
+        cap = self.page_cap(MAX_API_PAGES)
+        for page in range(cap):
             params = {
                 "format": "json",
                 "rows": API_ROWS,
                 "os": page * API_ROWS,
                 "fl": "*",
                 "project_ctry_code_exact": "PK",
+                "srt": "submission_deadline_date",
+                "order": "desc",
             }
             response = self.http.get(f"{API_URL}?{urlencode(params)}")
             payload = response.json()
             batch = payload.get("procnotices") or []
             listings.extend(self._parse_payload(payload, today=today))
             total = int(payload.get("total") or 0)
-            if len(batch) < API_ROWS or (page + 1) * API_ROWS >= total:
+            # Deadline-descending order puts every open notice first. Stop
+            # after K consecutive pages without an open notice.
+            has_future = any(
+                isinstance(notice, dict)
+                and (deadline := _parse_deadline(notice.get("submission_deadline_date")))
+                is not None
+                and deadline.date() >= today
+                for notice in batch
+            )
+            no_open_pages = 0 if has_future else no_open_pages + 1
+            if (
+                len(batch) < API_ROWS
+                or (page + 1) * API_ROWS >= total
+                or no_open_pages >= k
+            ):
                 break
         return listings
 

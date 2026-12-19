@@ -16,6 +16,7 @@ from .providers import (
     GEMINI_URL,
     ProviderError,
     ProviderSettings,
+    _post_with_retries,
     embedding_settings_from_env,
 )
 
@@ -52,6 +53,7 @@ def embed_texts(
     transport: Any = None,
     task_type: str = "RETRIEVAL_DOCUMENT",
     timeout: float = 120.0,
+    retry_attempts: int = 3,
 ) -> list[list[float]] | None:
     """Return one embedding per text, or None when no provider is set.
 
@@ -73,8 +75,11 @@ def embed_texts(
         try:
             if settings.provider == "gemini":
                 url = f"{GEMINI_URL}/{settings.model}:batchEmbedContents"
-                response = transport.post(
+                response = _post_with_retries(
+                    transport,
                     url,
+                    api_key=settings.api_key,
+                    attempts=retry_attempts,
                     headers={"x-goog-api-key": settings.api_key},
                     json={
                         "requests": [
@@ -89,8 +94,11 @@ def embed_texts(
                     timeout=timeout,
                 )
             else:
-                response = transport.post(
+                response = _post_with_retries(
+                    transport,
                     f"{settings.base_url}/embeddings",
+                    api_key=settings.api_key,
+                    attempts=retry_attempts,
                     headers={"Authorization": f"Bearer {settings.api_key}"},
                     json={"model": settings.model, "input": batch},
                     timeout=timeout,

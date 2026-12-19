@@ -11,6 +11,7 @@ When retrieval finds nothing the answer is exactly
 from __future__ import annotations
 
 import math
+import os
 import re
 from collections import Counter
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ from typing import Any
 from .config import NOT_FOUND
 from .embeddings import cosine_similarity, embed_query
 from .providers import ProviderError, ask_json, settings_from_env
+from .textmatch import quote_in_text
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _STOP = frozenset(
@@ -27,6 +29,89 @@ _STOP = frozenset(
     "were what when where which who whom whose why will with would you your not "
     "no about list describe explain give summarize".split()
 )
+#: Roman Urdu filler words. Without them a question such as "bid security
+#: kitni hai?" never matches a chunk: half its terms are words no tender
+#: contains, and the coverage check below would drop every passage.
+_STOP_UR = frozenset(
+    "kya hai hain ho hoga hogi hoon tha thi the ka ki ke ko mein me mai se par "
+    "per pe aur ya ye yeh wo woh is iss us uss kitna kitni kitne kab kaun kon "
+    "kis kisi kaise kahan kidhar kyun kyon karna karni karne karte kar kare "
+    "sakta sakti sakte sakta hota hoti hote chahiye chahie batao batayen "
+    "bataen bataye bata mujhe mujhay hum humein aap apna apni apne tak wala "
+    "wali wale liye lie ke-liye bhi hi to toh nahi nahin kuch koi sab zaroori "
+    "zarurat lagta lagti lagte diya di diye den dena milega milegi log logon "
+    "tender tenders".split()
+)
+_STOP = _STOP | _STOP_UR
+
+#: Question word -> tender-document words that usually carry the answer.
+#: Keys are already stemmed (see ``_stem``). Roman Urdu and English
+#: paraphrases both map onto the labels PPRA/EPADS documents really use.
+_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "zamanat": ("security", "earnest", "cdr", "guarantee", "deposit"),
+    "zimanat": ("security", "earnest", "cdr", "guarantee", "deposit"),
+    "earnest": ("security", "cdr", "deposit"),
+    "cdr": ("security", "earnest", "deposit"),
+    "raqam": ("amount", "cost", "value", "estimated"),
+    "qeemat": ("cost", "price", "value", "estimated"),
+    "keemat": ("cost", "price", "value", "estimated"),
+    "lagat": ("cost", "estimated", "budget"),
+    "price": ("cost", "amount", "value"),
+    "budget": ("estimated", "cost", "value"),
+    "fee": ("challan", "refundable", "treasury"),
+    "challan": ("fee", "treasury", "deposit"),
+    "paisay": ("amount", "fee", "cost", "payment"),
+    "paise": ("amount", "fee", "cost", "payment"),
+    "tareekh": ("date", "closing", "deadline"),
+    "date": ("closing", "deadline", "opening"),
+    "deadline": ("closing", "date", "submission"),
+    "band": ("closing", "deadline", "date"),
+    "aakhri": ("last", "closing", "deadline", "date"),
+    "akhri": ("last", "closing", "deadline", "date"),
+    "last": ("closing", "deadline"),
+    "kholna": ("opening", "opened", "date"),
+    "khulega": ("opening", "opened", "date"),
+    "opening": ("opened", "date", "technical", "financial"),
+    "eligible": ("eligibility", "criteria", "qualification", "bidders"),
+    "eligibility": ("criteria", "qualification", "bidders"),
+    "apply": ("eligibility", "bidders", "submit", "criteria"),
+    "qualify": ("eligibility", "criteria", "qualification"),
+    "shart": ("criteria", "eligibility", "conditions", "must"),
+    "sharait": ("criteria", "eligibility", "conditions", "must"),
+    "sharaait": ("criteria", "eligibility", "conditions", "must"),
+    "ahliyat": ("eligibility", "criteria", "qualification"),
+    "document": ("required", "submit", "attachment", "annex"),
+    "kagzat": ("documents", "required", "submit", "attachment"),
+    "kaghzat": ("documents", "required", "submit", "attachment"),
+    "dastavez": ("documents", "required", "submit"),
+    "dastavezat": ("documents", "required", "submit"),
+    "jama": ("submit", "submission", "upload", "deposit"),
+    "jamaa": ("submit", "submission", "upload", "deposit"),
+    "submit": ("submission", "upload", "portal", "envelope", "sealed"),
+    "bhejna": ("submit", "submission", "upload", "sealed"),
+    "din": ("days", "period", "schedule"),
+    "mudat": ("period", "days", "schedule", "validity"),
+    "muddat": ("period", "days", "schedule", "validity"),
+    "delivery": ("supply", "schedule", "days", "period"),
+    "faraham": ("supply", "delivery"),
+    "payment": ("paid", "invoice", "days"),
+    "adaigi": ("payment", "paid", "invoice"),
+    "scope": ("work", "services", "description", "supply"),
+    "kaam": ("scope", "work", "services", "description"),
+    "tajurba": ("experience", "similar", "years", "contracts"),
+    "experience": ("similar", "years", "contracts"),
+    "tax": ("ntn", "fbr", "atl", "taxpayer", "registration"),
+    "ntn": ("tax", "fbr", "atl", "taxpayer"),
+    "fbr": ("tax", "ntn", "atl", "taxpayer"),
+    "score": ("marks", "evaluation", "points"),
+    "marks": ("score", "evaluation", "points"),
+    "number": ("marks", "score"),
+    "warranty": ("guarantee", "support", "maintenance"),
+    "funding": ("financed", "psdp", "grant", "credit"),
+    "contact": ("telephone", "email", "address", "phone"),
+    "rabta": ("contact", "telephone", "email", "address", "phone"),
+    "address": ("location", "office", "submit"),
+}
 
 #: Chunk size for retrieval, in words.
 CHUNK_WORDS = 120
@@ -69,12 +154,40 @@ Rules:
 """
 
 
+def _stem(token: str) -> str:
+    """Drop a plural/verb 's' so "documents" matches "document"."""
+    if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
+        return token[:-1]
+    return token
+
+
 def tokenize(text: str) -> list[str]:
     return [
-        token
+        stem
         for token in _TOKEN_RE.findall((text or "").lower())
         if token not in _STOP and len(token) > 1
+        for stem in (_stem(token),)
+        if stem not in _STOP
     ]
+
+
+def query_groups(question: str) -> list[tuple[str, ...]]:
+    """One group per question word: the word plus its likely synonyms.
+
+    A passage "covers" a group when it holds any word of the group, so a
+    Roman Urdu question can match the English wording of the document.
+    """
+    groups: list[tuple[str, ...]] = []
+    seen: set[str] = set()
+    for term in tokenize(question):
+        if term in seen:
+            continue
+        seen.add(term)
+        extra = tuple(
+            word for word in _SYNONYMS.get(term, ()) if word != term
+        )
+        groups.append((term, *dict.fromkeys(_stem(word) for word in extra)))
+    return groups
 
 
 @dataclass(frozen=True)
@@ -126,12 +239,16 @@ class BM25:
         }
 
     def scores(self, query: str) -> list[float]:
-        terms = tokenize(query)
+        weighted: dict[str, float] = {}
+        for term, *synonyms in query_groups(query):
+            weighted[term] = 1.0
+            for word in synonyms:
+                weighted.setdefault(word, 0.5)
         results: list[float] = []
         for index, counts in enumerate(self._counts):
             score = 0.0
             length = self._lengths[index] or 1
-            for term in terms:
+            for term, weight in weighted.items():
                 frequency = counts.get(term)
                 if not frequency:
                     continue
@@ -139,7 +256,7 @@ class BM25:
                 denominator = frequency + self.k1 * (
                     1 - self.b + self.b * (length / (self._average or 1))
                 )
-                score += idf * (frequency * (self.k1 + 1)) / denominator
+                score += weight * idf * (frequency * (self.k1 + 1)) / denominator
             results.append(score)
         return results
 
@@ -151,6 +268,15 @@ class BM25:
             reverse=True,
         )
         return [self.chunks[index] for index in ranked[:top_k]]
+
+
+def _semantic_threshold() -> float:
+    """Embedding-only cut-off; ``TENDERSCOUT_SEMANTIC_THRESHOLD`` overrides."""
+    raw = os.environ.get("TENDERSCOUT_SEMANTIC_THRESHOLD")
+    try:
+        return min(max(float(raw), 0.0), 1.0) if raw else SEMANTIC_ONLY_THRESHOLD
+    except ValueError:
+        return SEMANTIC_ONLY_THRESHOLD
 
 
 def is_broad_question(question: str) -> bool:
@@ -234,13 +360,17 @@ def _select_hits(
         else 0.0
         for chunk in chunks
     ]
-    query_terms = set(tokenize(question))
+    groups = query_groups(question)
+    chunk_terms: dict[int, set[str]] = {}
 
     def coverage(position: int) -> float:
-        if len(query_terms) <= 1:
+        if len(groups) <= 1:
             return 1.0
-        terms = set(tokenize(chunks[position].text))
-        return len(query_terms & terms) / len(query_terms)
+        terms = chunk_terms.get(position)
+        if terms is None:
+            terms = chunk_terms[position] = set(tokenize(chunks[position].text))
+        matched = sum(1 for group in groups if terms.intersection(group))
+        return matched / len(groups)
 
     coverage_floor = 0.15 if broad else 0.5
     allowed = [
@@ -261,7 +391,7 @@ def _select_hits(
         ranked.sort(key=lambda item: item[0], reverse=True)
         ranked_positions = [position for _, position in ranked]
     elif query_embedding and any(semantic):
-        threshold = 0.0 if broad else SEMANTIC_ONLY_THRESHOLD
+        threshold = 0.0 if broad else _semantic_threshold()
         best = max(range(len(chunks)), key=lambda position: semantic[position])
         if semantic[best] < threshold or semantic[best] <= 0:
             return []
@@ -349,10 +479,7 @@ def answer_question(
     ]
     if settings is None:
         return {
-            "answer": (
-                "No analysis provider is configured, so the passages that "
-                "matched the question are shown without a written answer."
-            ),
+            "answer": NOT_FOUND,
             "citations": [],
             "retrieved": retrieved,
             "provider": None,
@@ -412,8 +539,7 @@ def answer_question(
         verified = False
         for name, number, text in page_texts:
             if name == document and number == page:
-                normalized = re.sub(r"\s+", " ", quote).lower()
-                verified = normalized in re.sub(r"\s+", " ", text).lower()
+                verified = quote_in_text(quote, text, min_chars=6)
                 break
         citations.append(
             {

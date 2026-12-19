@@ -16,6 +16,8 @@ interface SearchableSelectProps {
   /** Selected option; "" means the clearing ("all") option. */
   value: string;
   options: string[];
+  /** Optional match counts shown as "Lahore (24)". */
+  counts?: Record<string, number>;
   /** Label of the clearing option, also the empty-input placeholder. */
   allLabel: string;
   disabled?: boolean;
@@ -39,6 +41,7 @@ export function SearchableSelect({
   label,
   value,
   options,
+  counts,
   allLabel,
   disabled = false,
   onChange,
@@ -73,9 +76,15 @@ export function SearchableSelect({
       : options;
     return [
       { value: "", label: allLabel },
-      ...matched.map((option) => ({ value: option, label: option })),
+      ...matched.map((option) => ({
+        value: option,
+        label:
+          counts && counts[option] !== undefined
+            ? `${option} (${counts[option]})`
+            : option,
+      })),
     ];
-  }, [options, query, allLabel]);
+  }, [options, query, allLabel, counts]);
 
   function choose(next: string) {
     onChange(next);

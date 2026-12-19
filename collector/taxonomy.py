@@ -867,9 +867,10 @@ def derive_taxonomy(
             changes["province"] = derived_province
 
     if not _clean(sector):
-        derived_sector = _first_match(text, _SECTOR_RULES)
-        if derived_sector:
-            changes["sector"] = derived_sector
+        result = classify_sector(title=title, description=description)
+        changes["sector"] = result.label
+        changes["sector_source"] = "rule"
+        changes["sector_confidence"] = result.confidence  # type: ignore[assignment]
 
     if not _clean(department):
         derived_department = _first_match(organization, _DEPARTMENT_RULES)
@@ -887,12 +888,14 @@ def derive_taxonomy(
 
 
 def enrich_taxonomy(opportunity: "NormalizedOpportunity") -> "NormalizedOpportunity":
-    """Return ``opportunity`` with derivable taxonomy fields filled in.
+    """Return ``opportunity`` with taxonomy fields derived from its subject.
 
-    Adapter-supplied values always win; the returned object is a copy when
-    something changed and the same object otherwise.
+    The sector always comes from :func:`classify_sector` (title + subject
+    description; the buyer is never the main signal). Adapter-supplied
+    geography is kept; missing city/province/department/category are
+    filled as before.
     """
-    changes = derive_taxonomy(
+    changes: dict[str, Any] = derive_taxonomy(
         title=opportunity.title,
         organization=opportunity.organization,
         description=opportunity.description,
@@ -902,6 +905,23 @@ def enrich_taxonomy(opportunity: "NormalizedOpportunity") -> "NormalizedOpportun
         department=opportunity.department,
         category=opportunity.category,
     )
+    result = classify_sector(
+        title=opportunity.title, description=opportunity.description
+    )
+    changes["sector"] = result.label
+    changes["sector_source"] = "rule"
+    changes["sector_confidence"] = result.confidence
+    current = opportunity.model_dump(
+        include={"sector", "sector_source", "sector_confidence"}
+    )
+    if all(current.get(key) == value for key, value in (
+        ("sector", changes["sector"]),
+        ("sector_source", changes["sector_source"]),
+        ("sector_confidence", changes["sector_confidence"]),
+    )):
+        changes.pop("sector")
+        changes.pop("sector_source")
+        changes.pop("sector_confidence")
     if not changes:
         return opportunity
     return opportunity.model_copy(update=changes)
@@ -936,16 +956,16 @@ _IT_INCLUDE_RULES: tuple[tuple[int, str], ...] = tuple(
         (3, r"\belectronic security system\b"),
         (3, r"\bservers?\b|\bstorage (?:area|array|system)\b|\bdata storage\b"),
         (3, r"\bcomputers?\b|\blaptops?\b|\bdesktops?\b|\bworkstations?\b"),
+        (3, r"\bprinters?\b|\bscanners?\b|\bphotocopiers?\b"),
         (3, r"\bcctv\b|\baccess control system\b|\bvideo surveillance\b"),
         (3, r"\benterprise resource planning\b|\berp system\b|\berp software\b"),
         (3, r"\bit (?:consulting|consultancy|audit|training)\b"),
         (2, r"\binformation technology\b|\bict (?:services|equipment|infrastructure)\b"),
-        (2, r"\bprinters?\b|\bscanners?\b|\bphotocopiers?\b"),
         (2, r"\bnetworking\b|\bnetwork infrastructure\b|\bwide area network\b"),
         (2, r"\bdomain name\b|\bhosting\b|\bemail server\b"),
         (2, r"\bdatabase\b|\bdata entry\b|\bdigitisation\b|\bdigitization\b"),
         (2, r"\bgis\b|\bmis\b|\bdashboard\b|\bapi integration\b"),
-        (2, r"\bmobile phones?\b|\bsmartphones?\b|\btablets?\b"),
+        (3, r"\bmobile phones?\b|\bsmartphones?\b|\btablets?\b"),
         (2, r"\bups\b|\buninterruptible power supply\b"),
         (2, r"\bit equipment\b|\bit hardware\b|\bit infrastructure\b"),
     )
@@ -981,7 +1001,8 @@ _IT_EXCLUDE_RULES: tuple[str, ...] = (
 _OTHER_INDUSTRY_RULES: dict[str, tuple[str, ...]] = {
     "Health & Medical": (
         r"\bmedical\b", r"\bmedicines?\b", r"\bhospitals?\b", r"\bsurgical\b",
-        r"\bvaccines?\b", r"\bambulances?\b", r"\bdental\b", r"\bpharmaceutical\w*\b",
+        r"\bvaccines?\b", r"\bvaccination\b", r"\bimmuni[sz]ation\b",
+        r"\bambulances?\b", r"\bdental\b", r"\bpharmaceutical\w*\b",
         r"\blaboratory\b", r"\bhealth\b",
     ),
     "Construction & Works": (
@@ -1009,11 +1030,12 @@ _OTHER_INDUSTRY_RULES: dict[str, tuple[str, ...]] = {
     ),
     "Agriculture & Livestock": (
         r"\bagriculture\b", r"\bseeds?\b", r"\bfertilizers?\b", r"\bpesticides?\b",
-        r"\blivestock\b", r"\bveterinary\b", r"\bdairy\b", r"\bfisheries\b",
+        r"\blivestock\b", r"\blivestock (?:vaccination|health|feed) services?\b",
+        r"\bveterinary\b", r"\bdairy\b", r"\bfisheries\b",
     ),
     "Defence & Security": (
         r"\bdefence\b", r"\bdefense\b", r"\bammunition\b", r"\bweapons?\b",
-        r"\bpolice\b", r"\bmilitary\b",
+        r"\bpolice\b", r"\bmilitary\b", r"\bsecurity guards?\b", r"\bsecurity\b",
     ),
     "Consulting & Professional Services": (
         r"\bconsultancy\b", r"\bconsulting\b", r"\bconsultants?\b", r"\bfeasibility\b",
@@ -1076,6 +1098,7 @@ class SectorResult:
     secondary: str | None
     source: str
     score: int
+    confidence: float = 0.0
 
 
 def classify_sector(
@@ -1097,37 +1120,45 @@ def classify_sector(
     if not text.strip():
         return SectorResult("Other", None, "rule", 0)
 
+    # Count distinct words matched by each IT rule (capped at 3 per rule)
+    # so "printers and scanners" or "digitisation ... data entry" score
+    # both subjects while one passing word stays weak.
     it_score = sum(
-        weight for weight, pattern in _IT_RULES if pattern.search(text)
+        weight * min(len(pattern.findall(text)), 3)
+        for weight, pattern in _IT_RULES
     )
     if it_score:
         # A strong IT subject (two clear terms, raw score >= 6) survives
         # the word "hospital" or "school" in the buyer's programme name;
         # a weak one (a single passing IT word) does not survive an
         # explicit non-IT subject such as tyres or furniture.
-        veto = 1 if it_score >= 6 else 4
+        veto = 0 if it_score >= 6 else 4
         it_score -= veto * _distinct_matches(_IT_EXCLUSIONS, text)
 
     scores: dict[str, int] = {"IT & Telecom": it_score}
     for label, patterns in _OTHER_RULES.items():
         matched = _distinct_matches(patterns, text)
         if matched:
-            scores[label] = matched * 2
+            scores[label] = matched * 3
 
+    # Low-confidence rule hits fall back to "Other" instead of a wrong
+    # label: one weak IT word (e.g. a single "ups") is not enough, while a
+    # single specific keyword from another industry (weight 3) is.
     ordered = [label for label in SECTOR_LABELS if label in scores]
     ordered.sort(key=lambda label: (-scores[label], SECTOR_LABELS.index(label)))
     best = ordered[0] if ordered else None
-    if best is None or scores[best] < 2 or best == "Other":
-        return SectorResult("Other", None, "rule", 0)
+    if best is None or scores[best] < 3 or best == "Other":
+        return SectorResult("Other", None, "rule", 0, 0.0)
+    confidence = round(min(1.0, scores[best] / 6.0), 2)
     second = next(
         (
             label
             for label in ordered[1:]
-            if scores[label] >= 2 and scores[label] < scores[best] - 1
+            if scores[label] >= 3 and scores[label] < scores[best] - 1
         ),
         None,
     )
-    return SectorResult(best, second, "rule", scores[best])
+    return SectorResult(best, second, "rule", scores[best], confidence)
 
 
 def reclassify(storage: Any) -> dict[str, int]:
@@ -1148,13 +1179,17 @@ def reclassify(storage: Any) -> dict[str, int]:
         )
         if result.label == "Other":
             stats["other"] += 1
-        values = {"sector": result.label, "sector_source": "rule"}
+        values: dict[str, Any] = {
+            "sector": result.label,
+            "sector_source": "rule",
+            "sector_confidence": result.confidence,
+        }
         if result.secondary:
             values["secondary_sector"] = result.secondary
         if (
             row.get("sector") == result.label
             and (row.get("secondary_sector") or None) == result.secondary
-            and row.get("sector_source")
+            and row.get("sector_source") == "rule"
         ):
             stats["unchanged"] += 1
             continue

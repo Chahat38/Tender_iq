@@ -7,9 +7,6 @@
  */
 
 import type {
-  AiAnalysis,
-  AiDedupResult,
-  AiRfpDraft,
   DuplicateLink,
   NotificationsPage,
   OpportunityDetail,
@@ -19,6 +16,9 @@ import type {
   SourceCoverage,
   TenderAnalysisRun,
   TenderChatResponse,
+  TenderFetchDocument,
+  TenderFetchFinish,
+  TenderFetchStart,
 } from "./types";
 
 /**
@@ -167,16 +167,16 @@ export interface ListParams {
   procurementType?: string;
   /** Keyword whose tenders a facet call should be scoped to. */
   q?: string;
+  /** Show every duplicate listing instead of one row per notice. */
+  includeDuplicates?: boolean;
   /** Buyer typeahead: substring on the organisation name. */
   buyer?: string;
   /** open / closing (next 7 days) / closed. */
   status?: "open" | "closing" | "closed";
   /** Words to hide (comma-joined by this client); max 10. */
   exclude?: string[];
-  /** newest = insertion order; closing = soonest deadline first. */
+  /** newest = first seen/newest first; closing = soonest deadline first. */
   sort?: "newest" | "closing";
-  /** Show every duplicate listing instead of one row per notice. */
-  includeDuplicates?: boolean;
   /** Only deadlines strictly before this ISO datetime. */
   deadlineBefore?: string;
   /** Only deadlines strictly after this ISO datetime. */
@@ -280,9 +280,10 @@ export function getNotifications(
   windowDays: number,
   limit = 50,
   signal?: AbortSignal,
+  since?: string,
 ): Promise<NotificationsPage> {
   return requestJson<NotificationsPage>(
-    `/notifications${queryString({ window_days: windowDays, limit })}`,
+    `/notifications${queryString({ window_days: windowDays, limit, since })}`,
     signal,
   );
 }
@@ -410,6 +411,8 @@ export interface Facets {
   departments: string[];
   procurement_types: string[];
   source_ids: number[];
+  /** Value -> matching tender count per facet (locations keyed by city). */
+  counts?: Record<string, Record<string, number>>;
 }
 
 /** Facet options for the given filters (GET /facets). */
@@ -446,23 +449,46 @@ export function getFacets(
   return requestJson<Facets>(`/facets${search ? `?${search}` : ""}`, signal);
 }
 
-/** Deterministic analysis (+ LLM summary when a key is configured). */
-export function aiAnalyze(
+/** Stage 1: read the source page, save details and list candidates. */
+export function startTenderFetch(
   opportunityId: number,
+  force = false,
   signal?: AbortSignal,
-): Promise<AiAnalysis> {
-  return requestJsonPost<AiAnalysis>(`/ai/analyze/${opportunityId}`, {}, signal);
+): Promise<TenderFetchStart> {
+  return requestJsonPost(
+    `/opportunities/${opportunityId}/fetch/start`,
+    { force },
+    signal,
+    analysisHeaders(),
+  );
 }
 
-/** Verify a candidate duplicate group really is one tender. */
-export function aiDedup(
-  opportunityIds: number[],
+/** Stage 2: download, extract and store one candidate file. */
+export function fetchTenderDocument(
+  opportunityId: number,
+  runId: string,
+  candidateIndex: number,
   signal?: AbortSignal,
-): Promise<AiDedupResult> {
-  return requestJsonPost<AiDedupResult>(
-    "/ai/dedup",
-    { opportunity_ids: opportunityIds },
+): Promise<TenderFetchDocument> {
+  return requestJsonPost(
+    `/opportunities/${opportunityId}/fetch/document`,
+    { run_id: runId, candidate_index: candidateIndex },
     signal,
+    analysisHeaders(),
+  );
+}
+
+/** Stage 3: index stored pages for chat and save the analysis. */
+export function finishTenderFetch(
+  opportunityId: number,
+  runId: string,
+  signal?: AbortSignal,
+): Promise<TenderFetchFinish> {
+  return requestJsonPost(
+    `/opportunities/${opportunityId}/fetch/finish`,
+    { run_id: runId },
+    signal,
+    analysisHeaders(),
   );
 }
 
@@ -492,6 +518,19 @@ export function getTenderAnalysis(
   );
 }
 
+/** Request cooperative cancellation of the active analysis job. */
+export function cancelTenderAnalysis(
+  opportunityId: number,
+  signal?: AbortSignal,
+): Promise<{ opportunity_id: number; cancelled: boolean; status: string }> {
+  return requestJsonPost(
+    `/opportunities/${opportunityId}/analysis/cancel`,
+    {},
+    signal,
+    analysisHeaders(),
+  );
+}
+
 /** Ask one question from the tender's stored pages only. */
 export function askTenderQuestion(
   opportunityId: number,
@@ -506,20 +545,3 @@ export function askTenderQuestion(
   );
 }
 
-/** Draft a bid/RFP document for one tender (needs an LLM key). */
-export function aiGenerateRfp(
-  opportunityId: number,
-  companyName: string,
-  capabilities: string[],
-  signal?: AbortSignal,
-): Promise<AiRfpDraft> {
-  return requestJsonPost<AiRfpDraft>(
-    "/ai/rfp",
-    {
-      opportunity_id: opportunityId,
-      company_name: companyName,
-      capabilities,
-    },
-    signal,
-  );
-}

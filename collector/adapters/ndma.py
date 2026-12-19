@@ -31,7 +31,7 @@ from dateutil import parser as date_parser
 from dateutil.tz import gettz
 from models import NormalizedOpportunity, RawListing
 
-from .base import FIXTURES_DIR, SourceAdapter
+from .base import FIXTURES_DIR, SourceAdapter, deadline_is_open
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +84,7 @@ class NdmaAdapter(SourceAdapter):
 
     source_name = SOURCE_NAME
     base_url = BASE_URL
+    source_key = "NDMA"
 
     def fetch_listings(self, since: datetime | None = None) -> list[RawListing]:
         if self.offline:
@@ -100,16 +101,53 @@ class NdmaAdapter(SourceAdapter):
                 )
             return listings
 
-        listings = self._parse_listing_page(
-            self.get_html(f"{self.base_url}{LISTING_PATH}")
-        )
-        for page in range(2, MAX_LISTING_PAGES + 1):
-            rows = self._parse_listing_page(
-                self.get_html(f"{self.base_url}{LISTING_PATH}?page={page}")
+        self.last_warning = None
+        today = datetime.now(_KARACHI_TZ).date()
+        k = self.adaptive_k()
+        cap = self.page_cap(MAX_LISTING_PAGES)
+        listings = []
+        any_open = False
+        no_open_pages = 0
+        for page in range(1, cap + 1):
+            url = (
+                f"{self.base_url}{LISTING_PATH}"
+                if page == 1
+                else f"{self.base_url}{LISTING_PATH}?page={page}"
             )
+            rows = self._parse_listing_page(self.get_html(url))
             if not rows:
                 break
             listings.extend(rows)
+            has_open = any(
+                deadline_is_open(
+                    _parse_date((raw.raw_data or {}).get("submission_text")),
+                    today,
+                )
+                for raw in rows
+            )
+            any_open = any_open or has_open
+            no_open_pages = 0 if has_open else no_open_pages + 1
+            if no_open_pages >= k:
+                break
+        if listings and not any_open:
+            latest = max(
+                (
+                    parsed
+                    for raw in listings
+                    if (
+                        parsed := _parse_date(
+                            (raw.raw_data or {}).get("submission_text")
+                        )
+                    )
+                    is not None
+                ),
+                default=None,
+            )
+            suffix = f" (newest deadline {latest.date().isoformat()})" if latest else ""
+            self.last_warning = (
+                f"NDMA: all {len(listings)} listing rows are past their "
+                f"closing date{suffix}; 0 open tenders"
+            )
         return listings
 
     def _parse_listing_page(self, html: str) -> list[RawListing]:

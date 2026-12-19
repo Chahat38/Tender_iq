@@ -13,9 +13,12 @@ import type {
 import {
   cleanBuyerName,
   daysUntil,
+  documentFormat,
+  documentStatusLabel,
+  formatBytes,
   formatDateTime,
 } from "../utils/format";
-import { AiAssistPanel } from "./AiAssistPanel";
+import { TenderFilePanel } from "./TenderFilePanel";
 import { StatusBadge } from "./StatusBadge";
 
 interface OpportunityDetailProps {
@@ -54,15 +57,25 @@ function DocumentsPanel({
   documents: DocumentLink[];
   sourceUrl: string | null;
 }) {
+  const gated = documents.some(
+    (document) =>
+      document.access_status === "captcha_gated" ||
+      document.access_status === "login_required",
+  );
   return (
     <div className="mt-6 rounded-xl border border-slate-800 bg-slate-950/40 p-4">
       <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">
         Documents ({documents.length})
       </h3>
+      {gated ? (
+        <p className="mt-2 text-sm text-amber-300">
+          Captcha/login on the source - open it manually
+        </p>
+      ) : null}
       {documents.length === 0 ? (
         <div className="mt-2.5 space-y-2">
           <p className="text-sm text-slate-400">
-            The source published no document for this tender.
+            No documents published by the source
           </p>
           {sourceUrl ? (
             <a
@@ -85,59 +98,106 @@ function DocumentsPanel({
                 <path d="M15 3h6v6" />
                 <path d="M10 14 21 3" />
               </svg>
-              Open on source to view documents
+              Open on source
             </a>
           ) : null}
         </div>
       ) : (
-        <ul className="mt-2.5 space-y-1.5">
-          {documents.map((document) => (
-            <li key={document.id} className="flex flex-wrap items-center gap-2">
-              <a
-                href={document.url}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/40 px-3 py-2 text-sm break-all text-sky-400 transition hover:border-sky-500/40 hover:bg-slate-900"
+        <ul className="mt-2.5 space-y-2">
+          {documents.map((document) => {
+            const status = document.access_status ?? document.extraction_status;
+            return (
+              <li
+                key={document.id}
+                className="rounded-lg border border-slate-800 bg-slate-950/40 p-3"
               >
-                <svg
-                  viewBox="0 0 24 24"
-                  className="h-4 w-4 shrink-0"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                  <path d="M14 2v6h6" />
-                </svg>
-                {document.filename ?? document.url}
-              </a>
-              {document.stored ? (
-                <a
-                  href={documentFileUrl(document.id)}
-                  download
-                  className="inline-flex min-h-11 items-center rounded-lg border border-emerald-700/60 px-3 py-2 text-xs font-semibold text-emerald-300 transition hover:border-emerald-600 hover:bg-emerald-900/20"
-                >
-                  Download PDF
-                </a>
-              ) : null}
-              {document.extraction_status ? (
-                <span className="ml-2 text-[11px] text-slate-500">
-                  {document.extraction_status === "ok"
-                    ? `${document.page_count ?? 0} page(s), read by ${
+                <div className="flex flex-wrap items-center gap-2">
+                  <a
+                    href={document.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex min-h-11 items-center gap-2 text-sm break-all text-sky-400 transition hover:underline"
+                  >
+                    <svg
+                      viewBox="0 0 24 24"
+                      className="h-4 w-4 shrink-0"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                      <path d="M14 2v6h6" />
+                    </svg>
+                    {document.filename ?? document.url}
+                  </a>
+                  {status ? (
+                    <span className="rounded-full border border-slate-700 px-2 py-0.5 text-[11px] text-slate-300">
+                      {documentStatusLabel(status)}
+                    </span>
+                  ) : null}
+                </div>
+                <p className="mt-1 text-[11px] text-slate-500">
+                  {documentFormat(document.mime_type, document.filename)} ·{" "}
+                  {document.page_count != null
+                    ? `${document.page_count} page(s)`
+                    : "pages unknown"}{" "}
+                  · {formatBytes(document.byte_size)}
+                  {document.extraction_status === "ok" &&
+                  document.extraction_method
+                    ? ` · read by ${
                         document.extraction_method === "ocr" ? "OCR" : "text"
                       }${
                         document.ocr_confidence != null
                           ? ` (${document.ocr_confidence}% confidence)`
                           : ""
                       }`
-                    : document.extraction_status}
-                </span>
-              ) : null}
-            </li>
-          ))}
+                    : ""}
+                </p>
+                {document.content_hash ? (
+                  <p className="mt-1 font-mono text-[10px] text-slate-600">
+                    sha256 {document.content_hash.slice(0, 16)}…
+                  </p>
+                ) : null}
+                {document.access_reason ? (
+                  <p className="mt-1 text-xs text-amber-300">
+                    {document.access_reason}
+                  </p>
+                ) : null}
+                {document.duplicate_of ? (
+                  <p className="mt-1 text-xs text-slate-400">
+                    Duplicate bytes of {document.duplicate_of}
+                  </p>
+                ) : null}
+                {(document.warnings ?? []).map((warning, index) => (
+                  <p key={index} className="mt-1 text-xs text-amber-300">
+                    Warning: {warning}
+                  </p>
+                ))}
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <a
+                    href={document.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex min-h-11 items-center rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300 hover:bg-slate-800"
+                  >
+                    Open on source
+                  </a>
+                  {document.stored ? (
+                    <a
+                      href={documentFileUrl(document.id)}
+                      download
+                      className="inline-flex min-h-11 items-center rounded-lg border border-emerald-700/60 px-3 py-2 text-xs font-semibold text-emerald-300 transition hover:border-emerald-600 hover:bg-emerald-900/20"
+                    >
+                      Download stored copy
+                    </a>
+                  ) : null}
+                </div>
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>
@@ -149,11 +209,15 @@ export function OpportunityDetail({ id, onBack }: OpportunityDetailProps) {
   const [detail, setDetail] = useState<OpportunityDetailData | null>(null);
   const [duplicates, setDuplicates] = useState<DuplicateLink[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
+
+  useEffect(() => {
+    setDetail(null);
+    setDuplicates([]);
+  }, [id]);
 
   useEffect(() => {
     const controller = new AbortController();
-    setDetail(null);
-    setDuplicates([]);
     setError(null);
     getOpportunity(id, controller.signal)
       .then(setDetail)
@@ -171,7 +235,7 @@ export function OpportunityDetail({ id, onBack }: OpportunityDetailProps) {
         }
       });
     return () => controller.abort();
-  }, [id]);
+  }, [id, refreshTick]);
 
   if (error !== null) {
     return (
@@ -290,8 +354,7 @@ export function OpportunityDetail({ id, onBack }: OpportunityDetailProps) {
               ))}
             </ul>
             <p className="mt-2 text-xs text-slate-500">
-              This is one notice published by several portals — use AI Assist to
-              confirm the match.
+              This is one notice published by several portals.
             </p>
           </div>
         ) : null}
@@ -374,7 +437,11 @@ export function OpportunityDetail({ id, onBack }: OpportunityDetailProps) {
       </section>
 
       <aside className="space-y-6">
-        <AiAssistPanel opportunityId={detail.id} duplicates={duplicates} />
+        <TenderFilePanel
+          opportunityId={detail.id}
+          detail={detail}
+          onUpdated={() => setRefreshTick((tick) => tick + 1)}
+        />
       </aside>
     </div>
   );

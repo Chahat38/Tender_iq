@@ -34,8 +34,9 @@ class TestAdapterWiring:
     def test_registered_specs_pass_the_gate(self) -> None:
         from compliance import passes
 
+        disabled_by_robots = {"pia", "ptcl"}
         for key, spec in SOURCE_REGISTRY.items():
-            assert passes(
+            allowed = passes(
                 {
                     "name": spec.source_name,
                     "active": spec.active,
@@ -43,7 +44,11 @@ class TestAdapterWiring:
                     "requires_authentication": spec.requires_authentication,
                     "robots_allowed": None,
                 }
-            ), f"{key} would be blocked by the compliance gate"
+            )
+            if key in disabled_by_robots:
+                assert not allowed, f"{key} must stay disabled (robots forbids)"
+            else:
+                assert allowed, f"{key} would be blocked by the compliance gate"
 
     def test_registry_adapter_type_matches_the_class(self) -> None:
         for key, spec in SOURCE_REGISTRY.items():
@@ -55,13 +60,29 @@ class TestAdapterWiring:
 
     def test_ci_collect_loop_covers_every_adapter(self) -> None:
         workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-        match = re.search(r"for adapter in ([a-z0-9_ ]+); do", workflow)
-        assert match, "collect.yml has no single-runner adapter loop"
-        covered = {item for item in match.group(1).split()}
-        assert covered == set(ADAPTERS), (
-            "collect.yml adapter loop out of sync with ADAPTERS: "
-            f"workflow={sorted(covered)} adapters={sorted(ADAPTERS)}"
+        assert "for adapter in $adapters; do" in workflow, (
+            "collect.yml has no single-runner adapter loop"
         )
+        # Both the default crawl list and the compliance gate list must
+        # name every adapter registered in main.ADAPTERS.
+        lists: list[str] = []
+        for match in re.finditer(r"adapters=\"([a-z0-9_ ]+)\"", workflow):
+            lists.append(match.group(1))
+        for loop in re.finditer(
+            r"for source in ([a-z0-9_ ]+); do", workflow
+        ):
+            lists.append(loop.group(1))
+        assert lists, "collect.yml has no adapter list"
+        for item in lists:
+            covered = {name for name in item.split()}
+            assert covered == set(ADAPTERS), (
+                "collect.yml adapter list out of sync with ADAPTERS: "
+                f"workflow={sorted(covered)} adapters={sorted(ADAPTERS)}"
+            )
+        # Schedule is every 6 hours with a sources dispatch input.
+        assert 'cron: "0 */6 * * *"' in workflow
+        assert "sources:" in workflow
+        assert "workflow_dispatch:" in workflow
 
     @pytest.mark.parametrize("key", sorted(ADAPTERS))
     def test_adapter_instantiates_offline(self, key: str) -> None:

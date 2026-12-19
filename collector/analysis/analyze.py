@@ -24,6 +24,7 @@ from typing import Any, Iterable
 
 from .config import NOT_FOUND
 from .providers import LLMAnswer, ProviderError, ask_json, settings_from_env
+from .textmatch import quote_in_text
 
 #: field name -> words that may label it on a page.
 FIELD_LABELS: dict[str, tuple[str, ...]] = {
@@ -107,18 +108,17 @@ def validate_quote(
 ) -> bool:
     """True when ``quote`` appears on the cited document page.
 
-    Whitespace is normalized and comparison is case-insensitive; the
-    document name and page number must match a page that was read.
+    Comparison ignores case, whitespace, punctuation, smart quotes and
+    line-break hyphenation; the document name and page number must match a page that was read.
     """
     if not quote or not document or page is None:
         return False
-    needle = _normalize(quote)
-    if len(needle) < 8:
+    if len(_normalize(quote)) < 8:
         return False
     for name, number, text in sources:
         if name != document or number != page:
             continue
-        return needle in _normalize(text)
+        return quote_in_text(quote, text)
     return False
 
 

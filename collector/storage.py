@@ -28,12 +28,16 @@ from filters import (
     sqlite_status_predicates,
 )
 from models import NormalizedOpportunity
-from search import match_query
+from search import regexp_match, strict_search_condition
 from storage_common import (
+    DOCUMENT_PROCESSING_STATUSES,
     NULL_DEADLINE_FILTER,
+    PROCESSING_STATUSES,
+    TRACKED_FIELDS,
     TRACKED_FIELDS as _TRACKED_FIELDS,
     collect_changes,
     db_value as _db_value,
+    document_kind_for_url,
     filename_from_url as _filename_from_url,
     interleave_by_source,
     plan_document_sync,
@@ -109,6 +113,7 @@ CREATE TABLE IF NOT EXISTS opportunities (
     sector TEXT,
     secondary_sector TEXT,
     sector_source TEXT,
+    sector_confidence REAL,
     department TEXT,
     procurement_type TEXT,
     content_hash TEXT NOT NULL,
@@ -117,6 +122,12 @@ CREATE TABLE IF NOT EXISTS opportunities (
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
     last_verified_at TEXT NOT NULL,
+    last_updated TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    priority INTEGER NOT NULL DEFAULT 0,
+    relevance_score INTEGER,
+    relevance_reason TEXT,
+    failure_reason TEXT,
     source_count INTEGER NOT NULL DEFAULT 1,
     raw_content TEXT,
     UNIQUE (source_id, external_id)
@@ -127,6 +138,7 @@ CREATE TABLE IF NOT EXISTS opportunity_documents (
     opportunity_id INTEGER NOT NULL REFERENCES opportunities(id) ON DELETE CASCADE,
     url TEXT NOT NULL,
     filename TEXT,
+    kind TEXT,
     content_hash TEXT,
     storage_path TEXT,
     mime_type TEXT,
@@ -140,6 +152,12 @@ CREATE TABLE IF NOT EXISTS opportunity_documents (
     ocr_pages INTEGER,
     ocr_confidence REAL,
     page_texts TEXT,
+    processing_status TEXT NOT NULL DEFAULT 'pending',
+    processing_reason TEXT,
+    document_summary TEXT,
+    extracted_content_hash TEXT,
+    warnings TEXT,
+    duplicate_of TEXT,
     UNIQUE (opportunity_id, url)
 );
 
@@ -153,6 +171,9 @@ CREATE TABLE IF NOT EXISTS tender_analyses (
     provider TEXT,
     model TEXT,
     error_message TEXT,
+    research_session_id TEXT,
+    research_expires_at TEXT,
+    research_progress TEXT,
     created_at TEXT,
     updated_at TEXT
 );
@@ -177,6 +198,7 @@ CREATE TABLE IF NOT EXISTS tender_document_chunks (
     chunk_index INTEGER NOT NULL,
     document_name TEXT NOT NULL,
     page INTEGER NOT NULL,
+    section TEXT,
     source_url TEXT NOT NULL,
     text TEXT NOT NULL,
     content_hash TEXT NOT NULL,
@@ -188,6 +210,34 @@ CREATE TABLE IF NOT EXISTS tender_document_chunks (
 
 CREATE INDEX IF NOT EXISTS idx_tender_chunks_opportunity
     ON tender_document_chunks (opportunity_id, id);
+
+CREATE TABLE IF NOT EXISTS opportunity_detail_fields (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    opportunity_id INTEGER NOT NULL REFERENCES opportunities(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    value TEXT NOT NULL,
+    source_url TEXT,
+    fetched_at TEXT NOT NULL,
+    UNIQUE (opportunity_id, label)
+);
+
+CREATE TABLE IF NOT EXISTS opportunity_fetch_runs (
+    id TEXT PRIMARY KEY,
+    opportunity_id INTEGER NOT NULL REFERENCES opportunities(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'running',
+    page_url TEXT,
+    page_text TEXT,
+    candidates TEXT,
+    results TEXT,
+    details TEXT,
+    error_message TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_fetch_runs_opportunity
+    ON opportunity_fetch_runs (opportunity_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS opportunity_requirements (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -237,7 +287,8 @@ CREATE TABLE IF NOT EXISTS opportunity_updates (
     old_value TEXT,
     new_value TEXT,
     detected_at TEXT NOT NULL,
-    update_type TEXT NOT NULL
+    update_type TEXT NOT NULL,
+    is_corrigendum INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS source_fetch_logs (
@@ -474,10 +525,18 @@ _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
         "sector": "TEXT",
         "secondary_sector": "TEXT",
         "sector_source": "TEXT",
+        "sector_confidence": "REAL",
         "department": "TEXT",
         "source_count": "INTEGER NOT NULL DEFAULT 1",
+        "last_updated": "TEXT",
+        "status": "TEXT NOT NULL DEFAULT 'pending'",
+        "priority": "INTEGER NOT NULL DEFAULT 0",
+        "relevance_score": "INTEGER",
+        "relevance_reason": "TEXT",
+        "failure_reason": "TEXT",
     },
     "opportunity_documents": {
+        "kind": "TEXT",
         "content_hash": "TEXT",
         "storage_path": "TEXT",
         "mime_type": "TEXT",
@@ -495,6 +554,23 @@ _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
         "access_status": "TEXT",
         "access_reason": "TEXT",
         "discovered_at": "TEXT",
+        "processing_status": "TEXT NOT NULL DEFAULT 'pending'",
+        "processing_reason": "TEXT",
+        "document_summary": "TEXT",
+        "extracted_content_hash": "TEXT",
+        "warnings": "TEXT",
+        "duplicate_of": "TEXT",
+    },
+    "tender_analyses": {
+        "research_session_id": "TEXT",
+        "research_expires_at": "TEXT",
+        "research_progress": "TEXT",
+    },
+    "tender_document_chunks": {
+        "section": "TEXT",
+    },
+    "opportunity_updates": {
+        "is_corrigendum": "INTEGER NOT NULL DEFAULT 0",
     },
     "profiles": {
         "exclude_words": "TEXT",
@@ -556,6 +632,7 @@ class Storage:
             timeout=30.0,
         )
         self.conn.row_factory = sqlite3.Row
+        self.conn.create_function("REGEXP", 2, regexp_match)
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA busy_timeout = 30000")
         self._create_schema()
@@ -585,6 +662,16 @@ class Storage:
                     self.conn.execute(
                         f"ALTER TABLE {table} ADD COLUMN {name} {declaration}"
                     )
+        # Created here, after the lifecycle columns are added to older
+        # databases, so the index never references a missing column.
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_opportunities_processing_queue "
+            "ON opportunities (status, priority DESC, last_updated)"
+        )
+        self.conn.execute(
+            "UPDATE opportunities SET last_updated = COALESCE(last_updated, first_seen_at) "
+            "WHERE last_updated IS NULL"
+        )
         # Created here, after user_id is added to older databases.
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_tender_chat_user "
@@ -779,9 +866,10 @@ class Storage:
                     source_id, external_id, reference_number, title,
                     organization, description, source_url, source_name,
                     published_at, deadline, location, province, sector,
-                    department, category, procurement_type, content_hash,
+                    sector_source, sector_confidence, department, category,
+                    procurement_type, content_hash,
                     first_seen_at, last_seen_at, last_verified_at, raw_content
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     source_id,
@@ -797,6 +885,8 @@ class Storage:
                     normalized.location,
                     normalized.province,
                     normalized.sector,
+                    normalized.sector_source,
+                    normalized.sector_confidence,
                     normalized.department,
                     normalized.category,
                     normalized.procurement_type,
@@ -816,19 +906,33 @@ class Storage:
         changes = self._collect_changes(existing, opportunity_id, normalized)
 
         if not changes:
+            # Still listed on the source: refresh both timestamps so the
+            # stale no-deadline pruning keeps open rows alive.
             self.conn.execute(
-                "UPDATE opportunities SET last_verified_at = ? WHERE id = ?",
-                (now, opportunity_id),
+                "UPDATE opportunities SET last_seen_at = ?, last_verified_at = ? "
+                "WHERE id = ?",
+                (now, now, opportunity_id),
             )
             self.conn.commit()
             return "unchanged"
 
+        # A changed source-content hash means a corrigendum: the cached
+        # summary/chunks are stale, so return the tender to the queue.
+        # A tracked-field change that does not affect the hash (for
+        # example a reclassified sector) must NOT trigger a re-scrape.
+        hash_changed = new_hash != str(existing["content_hash"] or "")
         for field_name, old_value, new_value in changes:
             update_type = (
                 "deadline_change" if field_name == "deadline" else "field_change"
             )
             self._record_update(
-                opportunity_id, field_name, old_value, new_value, update_type, now
+                opportunity_id,
+                field_name,
+                old_value,
+                new_value,
+                update_type,
+                now,
+                is_corrigendum=hash_changed,
             )
 
         # document_urls has no column on `opportunities` (documents live in
@@ -837,6 +941,13 @@ class Storage:
         set_clauses = [f"{name} = ?" for name, _, _ in column_changes]
         params = [new_value for _, _, new_value in column_changes]
         set_clauses += ["content_hash = ?", "last_seen_at = ?", "last_verified_at = ?"]
+        if hash_changed:
+            set_clauses += [
+                "status = 'pending'",
+                "failure_reason = NULL",
+                "last_updated = ?",
+            ]
+            params.append(now)
         self.conn.execute(
             f"""
             UPDATE opportunities
@@ -901,9 +1012,14 @@ class Storage:
             self.conn.execute("DELETE FROM opportunity_documents WHERE id = ?", (document_id,))
         for url in plan["insert"]:
             self.conn.execute(
-                "INSERT INTO opportunity_documents (opportunity_id, url, filename) "
-                "VALUES (?, ?, ?)",
-                (opportunity_id, url, _filename_from_url(url)),
+                "INSERT INTO opportunity_documents "
+                "(opportunity_id, url, filename, kind) VALUES (?, ?, ?, ?)",
+                (
+                    opportunity_id,
+                    url,
+                    _filename_from_url(url),
+                    document_kind_for_url(url),
+                ),
             )
         report = sync_report(
             len(plan["insert"]),
@@ -952,14 +1068,196 @@ class Storage:
         new_value: Any,
         update_type: str,
         detected_at: str,
+        *,
+        is_corrigendum: bool = False,
     ) -> None:
         """Write one row into ``opportunity_updates``."""
         self.conn.execute(
             "INSERT INTO opportunity_updates "
-            "(opportunity_id, field, old_value, new_value, detected_at, update_type) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (opportunity_id, field, old_value, new_value, detected_at, update_type),
+            "(opportunity_id, field, old_value, new_value, detected_at, "
+            "update_type, is_corrigendum) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                opportunity_id,
+                field,
+                old_value,
+                new_value,
+                detected_at,
+                update_type,
+                1 if is_corrigendum else 0,
+            ),
         )
+
+    # ------------------------------------------------------------------
+    # processing lifecycle queue (Stage 2 worker; Step 1 schema/queue)
+    # ------------------------------------------------------------------
+
+    def list_tenders_for_processing(
+        self,
+        limit: int = 0,
+        *,
+        statuses: tuple[str, ...] = ("pending",),
+        source_name: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return tenders the background worker should process next.
+
+        Higher ``priority`` wins (on-demand prioritisation sets it above
+        normal queued work); within a priority the oldest-updated row is
+        first so a crashed worker resumes from the front of the queue.
+        ``scraping`` rows are excluded: a stale claim is reclaimed only by
+        :meth:`claim_tender_processing` with an explicit cutoff.
+        """
+        if not statuses:
+            return []
+        unknown = set(statuses) - set(PROCESSING_STATUSES)
+        if unknown:
+            raise ValueError(f"unknown processing status: {sorted(unknown)}")
+        placeholders = ", ".join("?" for _ in statuses)
+        sql = (
+            "SELECT o.id, o.external_id, o.title, o.source_id, "
+            "s.name AS source_name, o.status, o.priority, o.last_updated, "
+            "o.source_url, o.content_hash FROM opportunities o "
+            "JOIN sources s ON s.id = o.source_id "
+            f"WHERE o.status IN ({placeholders})"
+        )
+        params: list[Any] = list(statuses)
+        if source_name:
+            sql += " AND s.name = ?"
+            params.append(source_name)
+        sql += (
+            " ORDER BY o.priority DESC, "
+            "COALESCE(o.last_updated, o.first_seen_at) ASC, o.id ASC"
+        )
+        if limit and limit > 0:
+            sql += " LIMIT ?"
+            params.append(limit)
+        return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
+
+    @_serialized_write
+    def claim_tender_processing(
+        self, opportunity_id: int, *, stale_before: str
+    ) -> bool:
+        """Atomically claim one tender for the worker.
+
+        A fresh ``scraping`` row belongs to another worker and is not
+        reclaimable. A claim older than ``stale_before`` is treated as
+        abandoned (worker crash) and may be taken over. Returns True only
+        for the worker that performed the transition.
+        """
+        now = utc_now_iso()
+        cur = self.conn.execute(
+            "UPDATE opportunities SET status = 'scraping', "
+            "last_updated = ?, failure_reason = NULL "
+            "WHERE id = ? AND (status = 'pending' OR "
+            "(status = 'scraping' AND last_updated IS NOT NULL "
+            "AND last_updated < ?))",
+            (now, opportunity_id, stale_before),
+        )
+        claimed = cur.rowcount > 0
+        if claimed:
+            self.conn.commit()
+        return claimed
+
+    @_serialized_write
+    def mark_tender_processing(
+        self,
+        opportunity_id: int,
+        status: str,
+        *,
+        failure_reason: str | None = None,
+        last_updated: str | None = None,
+    ) -> None:
+        """Record a finished/failed processing stage on one tender."""
+        if status not in PROCESSING_STATUSES:
+            raise ValueError(f"unknown processing status: {status}")
+        self.conn.execute(
+            "UPDATE opportunities SET status = ?, last_updated = ?, "
+            "failure_reason = ? WHERE id = ?",
+            (
+                status,
+                last_updated or utc_now_iso(),
+                failure_reason if status == "failed" else None,
+                opportunity_id,
+            ),
+        )
+        self.conn.commit()
+
+    @_serialized_write
+    def prioritize_tender(
+        self, opportunity_id: int, *, priority: int | None = None
+    ) -> int:
+        """Put a tender at the front of the queue, returning its priority.
+
+        ``priority=None`` takes the current maximum + 1, so the on-demand
+        request always outranks queued work without a hard-coded ceiling.
+        """
+        if priority is None:
+            row = self.conn.execute(
+                "SELECT COALESCE(MAX(priority), 0) + 1 AS next FROM opportunities"
+            ).fetchone()
+            priority = int(row["next"])
+        cur = self.conn.execute(
+            "UPDATE opportunities SET priority = ?, "
+            "status = CASE WHEN status IN ('parsed', 'embedded') "
+            "THEN 'pending' ELSE status END, "
+            "failure_reason = NULL, last_updated = ? WHERE id = ?",
+            (priority, utc_now_iso(), opportunity_id),
+        )
+        self.conn.commit()
+        if not cur.rowcount:
+            raise KeyError(opportunity_id)
+        return priority
+
+    def processing_queue_counts(self) -> dict[str, int]:
+        """Counts per lifecycle status for the future admin endpoint."""
+        counts = {status: 0 for status in PROCESSING_STATUSES}
+        for row in self.conn.execute(
+            "SELECT status, COUNT(*) AS n FROM opportunities GROUP BY status"
+        ):
+            status = str(row["status"] or "pending")
+            counts[status] = counts.get(status, 0) + int(row["n"])
+        return counts
+
+    @_serialized_write
+    def requeue_failed_tenders(self, limit: int = 0) -> int:
+        """Move failed tenders back to pending; returns the row count."""
+        sql = "UPDATE opportunities SET status = 'pending', failure_reason = NULL, last_updated = ? WHERE status = 'failed'"
+        params: list[Any] = [utc_now_iso()]
+        if limit and limit > 0:
+            sql += " AND id IN (SELECT id FROM opportunities WHERE status = 'failed' ORDER BY priority DESC, last_updated ASC LIMIT ?)"
+            params.append(limit)
+        cur = self.conn.execute(sql, params)
+        self.conn.commit()
+        return int(cur.rowcount)
+
+    @_serialized_write
+    def mark_document_processing(
+        self,
+        document_id: int,
+        status: str,
+        *,
+        reason: str | None = None,
+        document_summary: str | None = None,
+        extracted_content_hash: str | None = None,
+        extracted_at: str | None = None,
+    ) -> None:
+        """Record one document's processing result without failing the tender."""
+        if status not in DOCUMENT_PROCESSING_STATUSES:
+            raise ValueError(f"unknown document status: {status}")
+        self.conn.execute(
+            "UPDATE opportunity_documents SET processing_status = ?, "
+            "processing_reason = ?, document_summary = ?, "
+            "extracted_content_hash = ?, extracted_at = COALESCE(?, extracted_at) "
+            "WHERE id = ?",
+            (
+                status,
+                reason if status == "failed" else None,
+                document_summary,
+                extracted_content_hash,
+                extracted_at,
+                document_id,
+            ),
+        )
+        self.conn.commit()
 
     # ------------------------------------------------------------------
     # read helpers (used by tests and later stages)
@@ -1023,6 +1321,179 @@ class Storage:
             (opportunity_id,),
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def get_opportunity_detail_fields(
+        self, opportunity_id: int
+    ) -> list[dict[str, Any]]:
+        """Details last read from this tender's source page."""
+        rows = self.conn.execute(
+            "SELECT label, value, source_url, fetched_at "
+            "FROM opportunity_detail_fields WHERE opportunity_id = ? "
+            "ORDER BY id",
+            (opportunity_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    @_serialized_write
+    def replace_opportunity_detail_fields(
+        self, opportunity_id: int, fields: list[dict[str, Any]]
+    ) -> int:
+        """Replace the detail table of one tender (idempotent)."""
+        now = utc_now_iso()
+        self.conn.execute(
+            "DELETE FROM opportunity_detail_fields WHERE opportunity_id = ?",
+            (opportunity_id,),
+        )
+        seen: set[str] = set()
+        for row in fields:
+            label = str(row.get("label") or "").strip()
+            value = str(row.get("value") or "").strip()
+            if not label or not value or label in seen:
+                continue
+            seen.add(label)
+            self.conn.execute(
+                "INSERT INTO opportunity_detail_fields "
+                "(opportunity_id, label, value, source_url, fetched_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    opportunity_id,
+                    label,
+                    value,
+                    row.get("source_url"),
+                    row.get("fetched_at") or now,
+                ),
+            )
+        self.conn.commit()
+        return len(seen)
+
+    @_serialized_write
+    def apply_opportunity_detail_updates(
+        self,
+        opportunity_id: int,
+        changes: dict[str, tuple[Any, Any]],
+        *,
+        update_type: str = "detail_refresh",
+        detected_at: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Write selected column changes and one history row per change."""
+        allowed = set(TRACKED_FIELDS)
+        filtered = {k: v for k, v in changes.items() if k in allowed}
+        if not filtered:
+            return []
+        now = detected_at or utc_now_iso()
+        written: list[dict[str, Any]] = []
+        for column, (old, new) in filtered.items():
+            self.conn.execute(
+                f"UPDATE opportunities SET {column} = ? WHERE id = ?",
+                (new, opportunity_id),
+            )
+            self._record_update(
+                opportunity_id, column, old, new, update_type, now
+            )
+            written.append({"field": column, "old": old, "new": new})
+        self.conn.execute(
+            "UPDATE opportunities SET last_updated = ? WHERE id = ?",
+            (now, opportunity_id),
+        )
+        self.conn.commit()
+        return written
+
+    @_serialized_write
+    def create_fetch_run(
+        self,
+        run_id: str,
+        opportunity_id: int,
+        *,
+        page_url: str | None,
+        page_text: str | None,
+        candidates: list[dict[str, Any]],
+        details: list[dict[str, Any]],
+        status: str = "running",
+        created_at: str | None = None,
+    ) -> None:
+        """Create one staged fetch run (state lives in the database)."""
+        now = created_at or utc_now_iso()
+        self.conn.execute(
+            "INSERT INTO opportunity_fetch_runs (id, opportunity_id, status, "
+            "page_url, page_text, candidates, results, details, error_message, "
+            "created_at, updated_at, finished_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, '{}', ?, NULL, ?, ?, NULL)",
+            (
+                run_id,
+                opportunity_id,
+                status,
+                page_url,
+                page_text,
+                json.dumps(candidates),
+                json.dumps(details),
+                now,
+                now,
+            ),
+        )
+        self.conn.commit()
+
+    def get_fetch_run(self, run_id: str) -> dict[str, Any] | None:
+        """One staged fetch run by id, or None."""
+        row = self.conn.execute(
+            "SELECT * FROM opportunity_fetch_runs WHERE id = ?", (run_id,)
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    @_serialized_write
+    def update_fetch_run(
+        self,
+        run_id: str,
+        *,
+        status: str | None = None,
+        candidates: list[dict[str, Any]] | None = None,
+        results: dict[str, Any] | None = None,
+        details: list[dict[str, Any]] | None = None,
+        error_message: str | None = None,
+        finished_at: str | None = None,
+    ) -> None:
+        """Update the stored stage state of one fetch run."""
+        row = self.get_fetch_run(run_id)
+        if row is None:
+            return
+        now = utc_now_iso()
+        self.conn.execute(
+            "UPDATE opportunity_fetch_runs SET status = ?, candidates = ?, "
+            "results = ?, details = ?, error_message = ?, updated_at = ?, "
+            "finished_at = ? WHERE id = ?",
+            (
+                status if status is not None else row.get("status"),
+                json.dumps(candidates)
+                if candidates is not None
+                else row.get("candidates"),
+                json.dumps(results) if results is not None else row.get("results"),
+                json.dumps(details) if details is not None else row.get("details"),
+                error_message if error_message is not None else row.get("error_message"),
+                now,
+                finished_at if finished_at is not None else row.get("finished_at"),
+                run_id,
+            ),
+        )
+        self.conn.commit()
+
+    def latest_completed_fetch_run(
+        self, opportunity_id: int
+    ) -> dict[str, Any] | None:
+        """Most recent finished fetch run for one tender, or None."""
+        row = self.conn.execute(
+            "SELECT * FROM opportunity_fetch_runs WHERE opportunity_id = ? "
+            "AND status = 'complete' ORDER BY finished_at DESC, rowid DESC LIMIT 1",
+            (opportunity_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def count_active_fetch_runs(self, *, stale_before: str) -> int:
+        """Fresh runs still marked running (concurrency limit)."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM opportunity_fetch_runs "
+            "WHERE status = 'running' AND updated_at >= ?",
+            (stale_before,),
+        ).fetchone()
+        return int(row["n"]) if row is not None else 0
 
     # ------------------------------------------------------------------
     # document pipeline (Stage 5)
@@ -1171,18 +1642,24 @@ class Storage:
         provider: str | None = None,
         model: str | None = None,
         error_message: str | None = None,
+        research_session_id: str | None = None,
+        research_expires_at: str | None = None,
+        research_progress: str | None = None,
         created_at: str | None = None,
     ) -> None:
         """Insert or update the analysis row for one tender.
 
         Values not passed keep what the row already has, so a progress
-        update never wipes the stored result.
+        update never wipes the stored result. Session fields are minimal
+        metadata only; document text and embeddings stay in the
+        ephemeral session store.
         """
         now = created_at or utc_now_iso()
         self.conn.execute(
             "INSERT INTO tender_analyses (opportunity_id, status, stage, "
             "fingerprint, result, sources, provider, model, error_message, "
-            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "research_session_id, research_expires_at, research_progress, "
+            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT (opportunity_id) DO UPDATE SET "
             "status = excluded.status, "
             "stage = COALESCE(excluded.stage, tender_analyses.stage), "
@@ -1192,10 +1669,17 @@ class Storage:
             "provider = COALESCE(excluded.provider, tender_analyses.provider), "
             "model = COALESCE(excluded.model, tender_analyses.model), "
             "error_message = excluded.error_message, "
+            "research_session_id = COALESCE(excluded.research_session_id, "
+            "tender_analyses.research_session_id), "
+            "research_expires_at = COALESCE(excluded.research_expires_at, "
+            "tender_analyses.research_expires_at), "
+            "research_progress = COALESCE(excluded.research_progress, "
+            "tender_analyses.research_progress), "
             "updated_at = excluded.updated_at",
             (
                 opportunity_id, status, stage, fingerprint, result, sources,
-                provider, model, error_message, now, now,
+                provider, model, error_message, research_session_id,
+                research_expires_at, research_progress, now, now,
             ),
         )
         self.conn.commit()
@@ -1310,14 +1794,15 @@ class Storage:
             self.conn.execute(
                 "INSERT INTO tender_document_chunks "
                 "(opportunity_id, document_id, chunk_index, document_name, "
-                "page, source_url, text, content_hash, embedding_model, "
-                "embedding, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "page, section, source_url, text, content_hash, embedding_model, "
+                "embedding, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     opportunity_id,
                     document_id,
                     int(chunk["chunk_index"]),
                     document_name,
                     int(chunk["page"]),
+                    chunk.get("section"),
                     source_url,
                     str(chunk["text"]),
                     str(chunk["content_hash"]),
@@ -1334,7 +1819,7 @@ class Storage:
         """Stored RAG chunks for one tender only, in document order."""
         rows = self.conn.execute(
             "SELECT id, opportunity_id, document_id, chunk_index, "
-            "document_name, page, source_url, text, content_hash, "
+            "document_name, page, section, source_url, text, content_hash, "
             "embedding_model, embedding, created_at "
             "FROM tender_document_chunks WHERE opportunity_id = ? "
             "ORDER BY document_id, chunk_index",
@@ -1370,23 +1855,38 @@ class Storage:
         page_count: int | None,
         extraction_method: str | None,
         page_texts: str | None,
+        storage_path: str | None = None,
+        warnings: str | None = None,
+        duplicate_of: str | None = None,
+        access_status: str | None = None,
     ) -> int:
-        """Store one discovered document and its access/extraction state.
+        """Store one discovered document and its access/extraction state."""
+        from analysis.fetch_docs import status_slug
 
-        The original URL is the link the UI shows; no file is stored.
-        """
+        slug = access_status or status_slug(status)
+        stored_path = storage_path
+        if stored_path is None:
+            existing_path = self.conn.execute(
+                "SELECT storage_path FROM opportunity_documents "
+                "WHERE opportunity_id = ? AND url = ?",
+                (opportunity_id, url),
+            ).fetchone()
+            if existing_path is not None:
+                stored_path = existing_path["storage_path"]
         self.conn.execute(
             "INSERT INTO opportunity_documents (opportunity_id, url, filename, "
-            "mime_type, byte_size, fetched_at, content_hash, extracted_text, "
-            "extracted_at, extraction_method, extraction_status, page_count, "
-            "page_texts, discovered_label, access_status, access_reason, "
-            "discovered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "mime_type, byte_size, fetched_at, content_hash, storage_path, "
+            "extracted_text, extracted_at, extraction_method, extraction_status, "
+            "page_count, page_texts, discovered_label, access_status, "
+            "access_reason, discovered_at, warnings, duplicate_of) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT (opportunity_id, url) DO UPDATE SET "
             "filename = COALESCE(excluded.filename, opportunity_documents.filename), "
             "mime_type = COALESCE(excluded.mime_type, opportunity_documents.mime_type), "
             "byte_size = COALESCE(excluded.byte_size, opportunity_documents.byte_size), "
             "fetched_at = COALESCE(excluded.fetched_at, opportunity_documents.fetched_at), "
             "content_hash = COALESCE(excluded.content_hash, opportunity_documents.content_hash), "
+            "storage_path = COALESCE(excluded.storage_path, opportunity_documents.storage_path), "
             "extracted_text = COALESCE(excluded.extracted_text, opportunity_documents.extracted_text), "
             "extracted_at = COALESCE(excluded.extracted_at, opportunity_documents.extracted_at), "
             "extraction_method = COALESCE(excluded.extraction_method, opportunity_documents.extraction_method), "
@@ -1396,13 +1896,15 @@ class Storage:
             "discovered_label = COALESCE(excluded.discovered_label, opportunity_documents.discovered_label), "
             "access_status = excluded.access_status, "
             "access_reason = excluded.access_reason, "
-            "discovered_at = COALESCE(excluded.discovered_at, opportunity_documents.discovered_at)",
+            "discovered_at = COALESCE(excluded.discovered_at, opportunity_documents.discovered_at), "
+            "warnings = COALESCE(excluded.warnings, opportunity_documents.warnings), "
+            "duplicate_of = COALESCE(excluded.duplicate_of, opportunity_documents.duplicate_of)",
             (
                 opportunity_id, url, label, mime_type, byte_size, fetched_at,
-                content_hash, extracted_text,
+                content_hash, stored_path, extracted_text,
                 utc_now_iso() if extracted_text else None,
                 extraction_method, extraction_status, page_count, page_texts,
-                label, status, reason, fetched_at,
+                label, slug, reason, fetched_at, warnings, duplicate_of,
             ),
         )
         self.conn.commit()
@@ -2006,10 +2508,33 @@ class Storage:
             self.conn.execute(
                 f"DELETE FROM opportunities WHERE id IN ({placeholders})", chunk
             )
-        if expired_ids:
+        # Rows without a deadline stay while the source still lists them,
+        # but a row not seen for TENDERSCOUT_STALE_NO_DEADLINE_DAYS (30)
+        # days is stale and removed too.
+        try:
+            stale_days = max(
+                1, int(os.environ.get("TENDERSCOUT_STALE_NO_DEADLINE_DAYS", "30"))
+            )
+        except ValueError:
+            stale_days = 30
+        stale_cutoff = (now - timedelta(days=stale_days)).isoformat()
+        stale_rows = self.conn.execute(
+            "SELECT id FROM opportunities WHERE deadline IS NULL "
+            "AND last_seen_at < ?",
+            (stale_cutoff,),
+        ).fetchall()
+        stale_ids = [int(row["id"]) for row in stale_rows]
+        all_ids = expired_ids + stale_ids
+        for chunk_start in range(0, len(all_ids), 500):
+            chunk = all_ids[chunk_start : chunk_start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            self.conn.execute(
+                f"DELETE FROM opportunities WHERE id IN ({placeholders})", chunk
+            )
+        if all_ids:
             self.conn.commit()
             self.repair_duplicate_groups()
-        return len(expired_ids)
+        return len(all_ids)
 
     def repair_duplicate_groups(self) -> int:
         """Fix duplicate-group bookkeeping broken by pruning.
@@ -2176,11 +2701,18 @@ class Storage:
             buyer=buyer,
         )
         if sort == "closing":
-            # Earliest deadline first; undated rows last; ties newest
-            # first so recently discovered tenders surface within a day.
-            order_by = "(deadline IS NULL) ASC, deadline ASC, id DESC"
+            # Earliest open deadline first; undated next; already-closed
+            # tenders last; ties newest first so recently discovered
+            # tenders surface within a day.
+            order_by = (
+                "CASE WHEN deadline IS NULL THEN 1 "
+                "WHEN julianday(deadline) < julianday('now') THEN 2 "
+                "ELSE 0 END ASC, deadline ASC, id DESC"
+            )
         else:
-            order_by = "id DESC"
+            # Newest first = first seen most recently (a re-crawled older
+            # tender must not jump above a newly arrived one).
+            order_by = "first_seen_at DESC, id DESC"
         rows = self.conn.execute(
             f"SELECT * FROM opportunities{clause} "
             f"ORDER BY {order_by} LIMIT ? OFFSET ?",
@@ -2422,20 +2954,13 @@ class Storage:
             )
             params.append(department)
         if keyword:
-            # Keyword scope for the dropdown options: the same strict FTS5
-            # translation the search route uses, so every option a
-            # filter offers appears in that keyword's search results.
-            # Punctuation-only text has no word tokens and matches
-            # nothing, exactly like /search.
-            match = match_query(keyword)
-            if match is None:
-                where.append("0 = 1")
-            else:
-                where.append(
-                    "id IN (SELECT rowid FROM search_fts "
-                    "WHERE search_fts MATCH ?)"
-                )
-                params.append(match)
+            # Keyword scope for the dropdown options: the exact same strict
+            # AND condition the search route uses (title, organization,
+            # description, extracted documents), so every facet option
+            # appears in that keyword's search results.
+            strict_sql, strict_params = strict_search_condition(keyword, "o")
+            where.append(f"id IN (SELECT o.id FROM opportunities o WHERE {strict_sql})")
+            params.extend(strict_params)
         clause = f" WHERE {' AND '.join(where)}" if where else ""
         return clause, params
 
@@ -2534,10 +3059,15 @@ class Storage:
             "sector",
             "secondary_sector",
             "sector_source",
+            "sector_confidence",
             "department",
             "category",
         )
-        updates = [(key, values[key]) for key in allowed if values.get(key)]
+        updates = [
+            (key, values[key])
+            for key in allowed
+            if values.get(key) is not None and values.get(key) != ""
+        ]
         if not updates:
             return
         assignments = ", ".join(f"{key} = ?" for key, _ in updates)
@@ -2560,9 +3090,25 @@ class Storage:
             "SELECT s.*, "
             "(SELECT COUNT(*) FROM opportunities o "
             " WHERE o.source_id = s.id) AS opportunity_count, "
+            "(SELECT COUNT(*) FROM opportunities o WHERE o.source_id = s.id "
+            " AND (o.deadline IS NULL OR datetime(o.deadline, CASE WHEN "
+            "instr(o.deadline, '+') > 0 OR instr(o.deadline, 'Z') > 0 "
+            "THEN '0 hours' ELSE '-5 hours' END) > datetime('now'))) "
+            "AS open_count, "
+            "(SELECT COUNT(*) FROM opportunities o WHERE o.source_id = s.id "
+            " AND o.deadline IS NOT NULL AND datetime(o.deadline, CASE WHEN "
+            "instr(o.deadline, '+') > 0 OR instr(o.deadline, 'Z') > 0 "
+            "THEN '0 hours' ELSE '-5 hours' END) <= datetime('now')) "
+            "AS expired_count, "
             "(SELECT l.finished_at FROM source_fetch_logs l "
             " WHERE l.source_id = s.id AND l.failed = 0 "
             " ORDER BY l.id DESC LIMIT 1) AS last_success_at, "
+            "(SELECT l.found FROM source_fetch_logs l "
+            " WHERE l.source_id = s.id ORDER BY l.id DESC LIMIT 1) AS last_found, "
+            "(SELECT l.created FROM source_fetch_logs l "
+            " WHERE l.source_id = s.id ORDER BY l.id DESC LIMIT 1) AS last_new, "
+            "(SELECT l.updated FROM source_fetch_logs l "
+            " WHERE l.source_id = s.id ORDER BY l.id DESC LIMIT 1) AS last_updated, "
             "(SELECT l.error_message FROM source_fetch_logs l "
             " WHERE l.source_id = s.id "
             " ORDER BY l.id DESC LIMIT 1) AS last_error "
@@ -2655,27 +3201,32 @@ class Storage:
             "department": "departments",
             "procurement_type": "procurement_types",
         }
-        facets: dict[str, list[Any]] = {}
+        facets: dict[str, Any] = {"counts": {}}
         for field, column in columns.items():
             clause, params = self._opportunity_filter_clause(
                 **dict(filters, **{field: None})
             )
             not_empty = f"{column} IS NOT NULL AND {column} <> ''"
             where = f"{clause} AND {not_empty}" if clause else f" WHERE {not_empty}"
+            rows = self.conn.execute(
+                f"SELECT lower({column}) AS value, MIN({column}) AS label, "
+                f"COUNT(*) AS n FROM opportunities{where} "
+                f"GROUP BY lower({column}) ORDER BY n DESC, value",
+                params,
+            ).fetchall()
             if field == "procurement_type":
-                rows = self.conn.execute(
-                    f"SELECT {column} AS label, COUNT(*) AS n FROM opportunities"
-                    f"{where} GROUP BY lower({column}) ORDER BY n DESC, label",
-                    params,
-                ).fetchall()
-                facets[facet_keys[field]] = [str(row["label"]) for row in rows]
+                ordered_labels = [str(row["label"]) for row in rows]
+                counts = {
+                    str(row["label"]).lower(): int(row["n"]) for row in rows
+                }
+                facets[facet_keys[field]] = ordered_labels
+                facets["counts"][facet_keys[field]] = counts
             else:
-                rows = self.conn.execute(
-                    f"SELECT DISTINCT lower({column}) AS value FROM opportunities"
-                    f"{where} ORDER BY value",
-                    params,
-                ).fetchall()
-                facets[facet_keys[field]] = [str(row["value"]) for row in rows]
+                ordered = sorted(rows, key=lambda row: str(row["value"]))
+                facets[facet_keys[field]] = [str(row["value"]) for row in ordered]
+                facets["counts"][facet_keys[field]] = {
+                    str(row["value"]): int(row["n"]) for row in ordered
+                }
         clause, params = self._opportunity_filter_clause(
             **dict(filters, source_id=None)
         )
@@ -2685,8 +3236,8 @@ class Storage:
             else " WHERE source_id IS NOT NULL"
         )
         rows = self.conn.execute(
-            f"SELECT DISTINCT source_id FROM opportunities{source_where} "
-            "ORDER BY source_id",
+            f"SELECT source_id, COUNT(*) AS n FROM opportunities{source_where} "
+            "GROUP BY source_id ORDER BY source_id",
             params,
         ).fetchall()
         facets["source_ids"] = [
@@ -2694,6 +3245,11 @@ class Storage:
             for row in rows
             if row["source_id"] is not None
         ]
+        facets["counts"]["source_ids"] = {
+            str(int(row["source_id"])): int(row["n"])
+            for row in rows
+            if row["source_id"] is not None
+        }
         return facets
 
     def list_duplicates(self, opportunity_id: int) -> list[dict[str, Any]]:
@@ -2724,25 +3280,32 @@ class Storage:
         limit: int = 50,
         *,
         now: datetime | None = None,
+        since: datetime | None = None,
         filter_clause: str | None = None,
         filter_params: list[Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """Primary rows newly published within the last ``days`` days.
+        """Primary rows first seen within the window (or since ``since``).
 
-        Ordered by publication date, newest first. ``published_at`` is
-        a stored ISO-8601 string so string comparison against the
-        computed cutoff works; undated rows are ignored.
+        "New" means added to the tracker (``first_seen_at``), not the
+        source's own publication date, so the feed lists tenders that
+        arrived since the user's last visit. Expired rows never appear.
         """
         now = now or datetime.now(timezone.utc)
-        cutoff = (now - timedelta(days=days)).isoformat()
+        cutoff = (
+            since.astimezone(timezone.utc).isoformat()
+            if since is not None and since.tzinfo is not None
+            else (since.isoformat() if since is not None else (now - timedelta(days=days)).isoformat())
+        )
         limit = min(max(int(limit), 0), _API_RESULT_LIMIT_MAX)
         extra, extra_params = _append_filter_clause(filter_clause, filter_params)
         rows = self.conn.execute(
             "SELECT * FROM opportunities "
-            "WHERE is_primary = 1 AND published_at IS NOT NULL "
-            "AND published_at >= ?" + extra +
-            " ORDER BY published_at DESC, id DESC LIMIT ?",
-            (cutoff, *extra_params, limit),
+            "WHERE is_primary = 1 AND first_seen_at >= ? AND "
+            "(deadline IS NULL OR datetime(deadline, CASE WHEN "
+            "instr(deadline, '+') > 0 OR instr(deadline, 'Z') > 0 "
+            "THEN '0 hours' ELSE '-5 hours' END) > datetime(?))" + extra +
+            " ORDER BY first_seen_at DESC, id DESC LIMIT ?",
+            (cutoff, now.isoformat(), *extra_params, limit),
         ).fetchall()
         return [dict(row) for row in rows]
 

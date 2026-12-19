@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { DocumentPreview } from "../types";
 import { cleanBuyerName, formatDateTime } from "../utils/format";
 import { StatusBadge } from "./StatusBadge";
@@ -21,12 +22,46 @@ export interface TableRow {
   documents?: DocumentPreview[];
   /** Total documents; may be larger than `documents.length`. */
   documentCount?: number;
+  /** First collected timestamp; a recent one shows the "New" badge. */
+  firstSeenAt?: string | null;
 }
 
 interface OpportunityTableProps {
   rows: TableRow[];
   loading: boolean;
   onSelect: (id: number) => void;
+  /** Custom empty state (chips, Clear all, "Try fewer words"). */
+  emptyState?: ReactNode;
+}
+
+/** True when first seen within the last 24 hours. */
+export function isNewTender(firstSeenAt?: string | null): boolean {
+  if (!firstSeenAt) return false;
+  const seen = Date.parse(firstSeenAt);
+  if (Number.isNaN(seen)) return false;
+  const age = Date.now() - seen;
+  return age >= -5 * 60 * 1000 && age <= 24 * 60 * 60 * 1000;
+}
+
+/** Render a search snippet where [word] marks a matched keyword. */
+function HighlightedSnippet({ text }: { text: string }) {
+  const parts = text.split(/(\[[^\]]+\])/g);
+  return (
+    <>
+      {parts.map((part, index) =>
+        part.startsWith("[") && part.endsWith("]") ? (
+          <mark
+            key={index}
+            className="rounded bg-sky-500/25 px-0.5 text-sky-100"
+          >
+            {part.slice(1, -1)}
+          </mark>
+        ) : (
+          <span key={index}>{part}</span>
+        ),
+      )}
+    </>
+  );
 }
 
 /** Short button caption: the file's basename, capped so a row stays readable. */
@@ -147,6 +182,7 @@ export function OpportunityTable({
   rows,
   loading,
   onSelect,
+  emptyState,
 }: OpportunityTableProps) {
   if (loading) {
     return (
@@ -159,9 +195,11 @@ export function OpportunityTable({
   if (rows.length === 0) {
     return (
       <div className="rounded-2xl border border-slate-800 bg-slate-900/60 px-6 py-16 text-center">
-        <p className="text-sm text-slate-400">
-          No tenders found. Try widening your filters or search terms.
-        </p>
+        {emptyState ?? (
+          <p className="text-sm text-slate-400">
+            No tenders match. Remove a filter or clear all.
+          </p>
+        )}
       </div>
     );
   }
@@ -193,8 +231,13 @@ export function OpportunityTable({
                 className="group cursor-pointer border-b border-slate-800/60 transition last:border-b-0 hover:bg-slate-800/40"
               >
                 <td className="px-5 py-4">
-                  <div className="font-medium text-slate-100 transition group-hover:text-sky-200">
-                    {row.title ?? "(untitled)"}
+                  <div className="flex flex-wrap items-center gap-2 font-medium text-slate-100 transition group-hover:text-sky-200">
+                    {isNewTender(row.firstSeenAt) ? (
+                      <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-300">
+                        New
+                      </span>
+                    ) : null}
+                    <span>{row.title ?? "(untitled)"}</span>
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-slate-500">
                     <span className="font-mono">{row.externalId}</span>
@@ -206,7 +249,7 @@ export function OpportunityTable({
                   </div>
                   {row.snippet ? (
                     <div className="mt-1.5 line-clamp-2 max-w-xl text-xs leading-relaxed text-slate-400">
-                      {row.snippet}
+                      <HighlightedSnippet text={row.snippet} />
                     </div>
                   ) : null}
                 </td>

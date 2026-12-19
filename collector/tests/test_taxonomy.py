@@ -80,6 +80,8 @@ class TestDerivation:
         assert changes == {
             "province": "Punjab",
             "sector": "IT & Telecom",
+            "sector_source": "rule",
+            "sector_confidence": 1.0,
             "department": "Information Technology",
             "category": "Equipment & IT Infrastructure",
         }
@@ -102,8 +104,12 @@ class TestDerivation:
         )
         assert changes == {}
 
-    def test_nothing_derivable_returns_empty(self) -> None:
-        assert derive_taxonomy(title="Quarterly progress meeting minutes") == {}
+    def test_nothing_derivable_gets_other_sector_only(self) -> None:
+        assert derive_taxonomy(title="Quarterly progress meeting minutes") == {
+            "sector": "Other",
+            "sector_source": "rule",
+            "sector_confidence": 0.0,
+        }
 
     def test_business_area_categories_are_derived(self) -> None:
         cases = {

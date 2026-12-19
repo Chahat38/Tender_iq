@@ -7,18 +7,12 @@ import { SearchableSelect } from "./SearchableSelect";
  * Government / Private checkboxes and a multi-select source list),
  * city, industry, category, department and procurement type
  * (each listing the values the tenders carry, with an "All …" default)
- * plus a deadline date range, an order switch (newest / closing soon) and
- * a toggle that reveals mirrored duplicate listings.
+ * plus an order switch (newest / closing soon) and a toggle that reveals
+ * mirrored duplicate listings.
  * Values the user picks are opaque strings sent straight to the API;
- * scraped facet values are never parsed by the UI. The deadline range
- * sends date-only strings; the API compares the stored ISO date's first
- * ten characters (the deadline's Pakistan-local date), inclusive on both
- * ends.
+ * scraped facet values are never parsed by the UI.
  */
 export type SortValue = "newest" | "closing";
-
-/** Notice status window; "" means every status. */
-export type StatusValue = "" | "open" | "closing" | "closed";
 
 const DEFAULT_SOURCE_KINDS: SourceKind[] = ["government", "corporate"];
 
@@ -32,16 +26,6 @@ export interface FilterValues {
   sector: string;
   department: string;
   procurementType: string;
-  /** Buyer typeahead: substring on the canonical organisation name. */
-  buyer: string;
-  /** Notice status window. */
-  status: StatusValue;
-  /** Words the user does not want to see (title/description/category). */
-  excludeWords: string[];
-  /** ISO date (YYYY-MM-DD) or "" — inclusive lower bound on deadlines. */
-  deadlineFrom: string;
-  /** ISO date (YYYY-MM-DD) or "" — inclusive upper bound on deadlines. */
-  deadlineTo: string;
   /** newest = insertion order; closing = soonest deadline first. */
   sort: SortValue;
   /** Show every duplicate listing instead of one row per notice. */
@@ -57,11 +41,6 @@ export const EMPTY_FILTERS: FilterValues = {
   sector: "",
   department: "",
   procurementType: "",
-  buyer: "",
-  status: "",
-  excludeWords: [],
-  deadlineFrom: "",
-  deadlineTo: "",
   sort: "closing",
   includeDuplicates: false,
 };
@@ -84,13 +63,6 @@ export function filtersToQuery(filters: FilterValues): string {
   if (filters.category) params.set("category", filters.category);
   if (filters.department) params.set("department", filters.department);
   if (filters.procurementType) params.set("type", filters.procurementType);
-  if (filters.buyer) params.set("buyer", filters.buyer);
-  if (filters.status) params.set("status", filters.status);
-  if (filters.excludeWords.length > 0) {
-    params.set("exclude", filters.excludeWords.join(","));
-  }
-  if (filters.deadlineFrom) params.set("from", filters.deadlineFrom);
-  if (filters.deadlineTo) params.set("to", filters.deadlineTo);
   if (filters.sort !== "closing") params.set("sort", filters.sort);
   if (filters.includeDuplicates) params.set("mirrors", "1");
   return params.toString();
@@ -101,7 +73,6 @@ export function filtersFromQuery(query: string): FilterValues {
   const params = new URLSearchParams(query);
   const kinds = params.get("kinds");
   const sort = params.get("sort");
-  const status = params.get("status");
   return {
     ...EMPTY_FILTERS,
     sourceKinds: kinds
@@ -121,18 +92,6 @@ export function filtersFromQuery(query: string): FilterValues {
     category: params.get("category") ?? "",
     department: params.get("department") ?? "",
     procurementType: params.get("type") ?? "",
-    buyer: params.get("buyer") ?? "",
-    status:
-      status === "open" || status === "closing" || status === "closed"
-        ? status
-        : "",
-    excludeWords: (params.get("exclude") ?? "")
-      .split(",")
-      .map((term) => term.trim())
-      .filter(Boolean)
-      .slice(0, 10),
-    deadlineFrom: params.get("from") ?? "",
-    deadlineTo: params.get("to") ?? "",
     sort: sort === "newest" ? "newest" : "closing",
     includeDuplicates: params.get("mirrors") === "1",
   };
@@ -156,11 +115,6 @@ export function filtersAreDefault(filters: FilterValues): boolean {
     filters.sector === "" &&
     filters.department === "" &&
     filters.procurementType === "" &&
-    filters.buyer === "" &&
-    filters.status === "" &&
-    filters.excludeWords.length === 0 &&
-    filters.deadlineFrom === "" &&
-    filters.deadlineTo === "" &&
     filters.sort === "closing" &&
     filters.includeDuplicates === false
   );
@@ -175,11 +129,6 @@ function activeFilterCount(filters: FilterValues): number {
   if (filters.sector) count += 1;
   if (filters.department) count += 1;
   if (filters.procurementType) count += 1;
-  if (filters.buyer) count += 1;
-  if (filters.status) count += 1;
-  if (filters.excludeWords.length > 0) count += 1;
-  if (filters.deadlineFrom) count += 1;
-  if (filters.deadlineTo) count += 1;
   if (filters.sort !== "closing") count += 1;
   if (filters.includeDuplicates) count += 1;
   return count;
@@ -199,7 +148,9 @@ interface FilterBarProps {
   sectors: string[];
   departments: string[];
   procurementTypes: string[];
-  /** Sources with tenders for the active keyword; omitted shows them all. */
+  /** Counts from /facets, shown next to each option ("Lahore (24)"). */
+  counts?: Record<string, Record<string, number>>;
+  /** Sources with matching tenders; omitted shows them all. */
   visibleSourceIds?: number[];
   disabled: boolean;
   onChange: (values: FilterValues) => void;
@@ -244,14 +195,13 @@ function facetLabel(value: string): string {
     .join(" ");
 }
 
-/**
- * Keep the current choice listed even when its facet no longer offers it,
- * so narrowing the options never blanks out an active filter.
- */
-function withSelected(options: string[], selected: string): string[] {
-  return selected !== "" && !options.includes(selected)
-    ? [selected, ...options]
-    : options;
+/** Count suffix for a facet option: "Lahore (24)". */
+function countSuffix(
+  counts: Record<string, number> | undefined,
+  value: string,
+): string {
+  const count = counts?.[value] ?? counts?.[value.toLowerCase()];
+  return count === undefined ? "" : ` (${count})`;
 }
 
 function FieldLabel({ children }: { children: string }) {
@@ -317,101 +267,6 @@ function sourceKindOf(source: {
 }
 
 /**
- * "Do not show" words: an input that adds a term on Enter or comma and
- * shows every term as a removable chip. The API never reads the buyer
- * name for these words.
- */
-function ExcludeWordsField({
-  values,
-  disabled,
-  onChange,
-}: {
-  values: FilterValues;
-  disabled: boolean;
-  onChange: (values: FilterValues) => void;
-}) {
-  const [draft, setDraft] = useState("");
-
-  function addTerms(text: string) {
-    const next = text
-      .split(",")
-      .map((term) => term.trim())
-      .filter(Boolean);
-    if (next.length === 0) {
-      return;
-    }
-    const merged = [...values.excludeWords];
-    for (const term of next) {
-      if (
-        merged.length < 10 &&
-        !merged.some((existing) => existing.toLowerCase() === term.toLowerCase())
-      ) {
-        merged.push(term);
-      }
-    }
-    onChange({ ...values, excludeWords: merged });
-    setDraft("");
-  }
-
-  return (
-    <div className="col-span-2 sm:col-span-3 lg:col-span-6">
-      <FieldLabel>Exclude words</FieldLabel>
-      <div className="flex flex-wrap items-center gap-2">
-        <input
-          type="text"
-          value={draft}
-          onChange={(event) => setDraft(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" || event.key === ",") {
-              event.preventDefault();
-              // Read the input itself, not the state snapshot: a comma or
-              // Enter can arrive in the same tick as the typed text.
-              addTerms(event.currentTarget.value);
-            } else if (event.key === "Backspace" && draft === "") {
-              onChange({
-                ...values,
-                excludeWords: values.excludeWords.slice(0, -1),
-              });
-            }
-          }}
-          onBlur={(event) => addTerms(event.currentTarget.value)}
-          disabled={disabled || values.excludeWords.length >= 10}
-          aria-label="Words to exclude"
-          placeholder="e.g. tyres, furniture (press Enter)"
-          className={`${FIELD_CLASS} sm:w-72`}
-        />
-        {values.excludeWords.map((term) => (
-          <span
-            key={term}
-            className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs text-rose-200"
-          >
-            {term}
-            <button
-              type="button"
-              aria-label={`Remove exclude word ${term}`}
-              onClick={() =>
-                onChange({
-                  ...values,
-                  excludeWords: values.excludeWords.filter((item) => item !== term),
-                })
-              }
-              disabled={disabled}
-              className="rounded-full px-1 text-rose-300 transition hover:bg-rose-500/20"
-            >
-              ×
-            </button>
-          </span>
-        ))}
-      </div>
-      <p className="mt-1 text-[11px] text-slate-500">
-        Tenders with these words in the title, description or category are
-        hidden. The buyer name is never checked.
-      </p>
-    </div>
-  );
-}
-
-/**
  * One "Sources" control: a button that opens a panel holding a search
  * box, the Government/Private checkboxes and a scrollable multi-select
  * list of every source. Picked sources narrow the results to those
@@ -422,12 +277,14 @@ function ExcludeWordsField({
 function SourcesFilter({
   sources,
   visibleSourceIds,
+  sourceCounts,
   values,
   disabled,
   onChange,
 }: {
   sources: FilterBarProps["sources"];
   visibleSourceIds?: number[];
+  sourceCounts?: Record<string, number>;
   values: FilterValues;
   disabled: boolean;
   onChange: (values: FilterValues) => void;
@@ -459,8 +316,11 @@ function SourcesFilter({
   const visible = sources.filter(
     (source) =>
       values.sourceKinds.includes(sourceKindOf(source)) &&
-      // A source with no stored tenders is not offered (A10).
-      ((source.opportunity_count ?? 1) > 0 ||
+      // A source with no matching tenders is hidden (never selectable),
+      // except an already-selected one that is being cleared by App.
+      ((sourceCounts
+        ? (sourceCounts[String(source.id)] ?? 0) > 0
+        : (source.opportunity_count ?? 1) > 0) ||
         values.sourceIds.includes(source.id)) &&
       source.name.toLowerCase().includes(needle) &&
       (keywordScope === null ||
@@ -597,7 +457,12 @@ function SourcesFilter({
                       }
                       className="h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-800 accent-sky-500"
                     />
-                    <span className="truncate">{source.name}</span>
+                    <span className="truncate">
+                      {source.name}
+                      {sourceCounts?.[String(source.id)] !== undefined
+                        ? ` (${sourceCounts[String(source.id)]})`
+                        : ""}
+                    </span>
                   </label>
                 </li>
               ))
@@ -620,6 +485,7 @@ export function FilterBar(props: FilterBarProps) {
     procurementTypes,
     disabled,
   } = props;
+  const counts = props.counts ?? {};
   const applied = activeFilterCount(values);
   // Phone: one "Filters (n)" button opens the sheet. Desktop keeps the
   // panel open, so the same markup serves both layouts.
@@ -681,7 +547,7 @@ export function FilterBar(props: FilterBarProps) {
               savePreferences({
                 sectors: values.sector ? [values.sector] : [],
                 source_ids: values.sourceIds,
-                buyers: values.buyer.trim() ? [values.buyer.trim()] : [],
+                buyers: [],
               })
                 .then(() => setSaveState("saved"))
                 .catch(() => setSaveState("error"));
@@ -708,6 +574,7 @@ export function FilterBar(props: FilterBarProps) {
           <SourcesFilter
             sources={sources}
             visibleSourceIds={props.visibleSourceIds}
+            sourceCounts={counts.source_ids}
             values={values}
             disabled={disabled}
             onChange={props.onChange}
@@ -719,7 +586,8 @@ export function FilterBar(props: FilterBarProps) {
           <SearchableSelect
             label="Filter by city"
             value={values.location}
-            options={withSelected(locations, values.location)}
+            options={locations}
+            counts={counts.locations}
             allLabel="All cities"
             disabled={disabled}
             onChange={(location) =>
@@ -738,9 +606,10 @@ export function FilterBar(props: FilterBarProps) {
             className={FIELD_CLASS}
           >
             <option value="">All industries</option>
-            {withSelected(sectors, values.sector).map((sector) => (
+            {sectors.map((sector) => (
               <option key={sector} value={sector}>
                 {facetLabel(sector)}
+                {countSuffix(counts.sectors, sector)}
               </option>
             ))}
           </select>
@@ -757,9 +626,10 @@ export function FilterBar(props: FilterBarProps) {
             className={FIELD_CLASS}
           >
             <option value="">All categories</option>
-            {withSelected(categories, values.category).map((category) => (
+            {categories.map((category) => (
               <option key={category} value={category}>
                 {category}
+                {countSuffix(counts.categories, category)}
               </option>
             ))}
           </select>
@@ -775,9 +645,10 @@ export function FilterBar(props: FilterBarProps) {
             className={FIELD_CLASS}
           >
             <option value="">All departments</option>
-            {withSelected(departments, values.department).map((department) => (
+            {departments.map((department) => (
               <option key={department} value={department}>
                 {facetLabel(department)}
+                {countSuffix(counts.departments, department)}
               </option>
             ))}
           </select>
@@ -794,86 +665,15 @@ export function FilterBar(props: FilterBarProps) {
             className={FIELD_CLASS}
           >
             <option value="">All types</option>
-            {withSelected(procurementTypes, values.procurementType).map((procurementType) => (
+            {procurementTypes.map((procurementType) => (
               <option key={procurementType} value={procurementType}>
                 {procurementType}
+                {countSuffix(counts.procurement_types, procurementType)}
               </option>
             ))}
           </select>
         </div>
 
-        <div>
-          <FieldLabel>Buyer</FieldLabel>
-          <input
-            type="text"
-            value={values.buyer}
-            onChange={change("buyer", props, (e) => e.target.value)}
-            disabled={disabled}
-            aria-label="Filter by buyer"
-            placeholder="Buyer name"
-            className={FIELD_CLASS}
-          />
-        </div>
-
-        <div>
-          <FieldLabel>Status</FieldLabel>
-          <select
-            value={values.status}
-            onChange={change("status", props, (e) => e.target.value as StatusValue)}
-            disabled={disabled}
-            aria-label="Filter by status"
-            className={FIELD_CLASS}
-          >
-            <option value="">All statuses</option>
-            <option value="open">Open</option>
-            <option value="closing">Closing in 7 days</option>
-            <option value="closed">Closed</option>
-          </select>
-        </div>
-
-        <ExcludeWordsField
-          values={values}
-          disabled={disabled}
-          onChange={props.onChange}
-        />
-
-        <div className="col-span-2">
-          <FieldLabel>Deadline window</FieldLabel>
-          <div className="flex items-center gap-2">
-            <label htmlFor="deadline-from" className="sr-only">
-              Deadline from
-            </label>
-            <input
-              id="deadline-from"
-              type="date"
-              value={values.deadlineFrom}
-              onChange={change("deadlineFrom", props, (e) => e.target.value)}
-              disabled={disabled}
-              aria-label="Deadline from"
-              title="Only tenders closing on or after this date"
-              className={`${FIELD_CLASS} flex-1`}
-            />
-            <span
-              aria-hidden="true"
-              className="text-slate-600"
-            >
-              →
-            </span>
-            <label htmlFor="deadline-to" className="sr-only">
-              Deadline to
-            </label>
-            <input
-              id="deadline-to"
-              type="date"
-              value={values.deadlineTo}
-              onChange={change("deadlineTo", props, (e) => e.target.value)}
-              disabled={disabled}
-              aria-label="Deadline to"
-              title="Only tenders closing on or before this date"
-              className={`${FIELD_CLASS} flex-1`}
-            />
-          </div>
-        </div>
       </div>
 
       <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-3">

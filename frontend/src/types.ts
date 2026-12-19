@@ -22,6 +22,11 @@ export interface Source {
   last_status: string | null;
   consecutive_failures: number | null;
   opportunity_count: number;
+  open_count?: number;
+  expired_count?: number;
+  last_found?: number | null;
+  last_new?: number | null;
+  last_updated?: number | null;
   last_error: string | null;
 }
 
@@ -64,6 +69,7 @@ export interface Opportunity {
   sector: string | null;
   secondary_sector?: string | null;
   sector_source?: string | null;
+  sector_confidence?: number | null;
   department: string | null;
   procurement_type: string | null;
   content_hash: string;
@@ -81,6 +87,10 @@ export interface DocumentLink {
   id: number;
   url: string;
   filename: string | null;
+  mime_type?: string | null;
+  byte_size?: number | null;
+  content_hash?: string | null;
+  fetched_at?: string | null;
   /** "ok" or "failed: <reason>" once the collector read the file. */
   extraction_status?: string | null;
   /** "text" or "ocr" when extraction ran. */
@@ -88,8 +98,20 @@ export interface DocumentLink {
   page_count?: number | null;
   ocr_pages?: number | null;
   ocr_confidence?: number | null;
+  access_status?: string | null;
+  access_reason?: string | null;
+  warnings?: string[];
+  duplicate_of?: string | null;
   /** True when the collector holds a local copy the API can serve. */
   stored?: boolean;
+}
+
+/** One label/value detail read from the tender's source page. */
+export interface FetchedDetail {
+  label: string;
+  value: string;
+  source_url: string | null;
+  fetched_at: string;
 }
 
 /** One recorded field change (UpdateOut). */
@@ -116,6 +138,7 @@ export interface OpportunityDetail extends Opportunity {
   documents: DocumentLink[];
   updates: FieldUpdate[];
   extracted_fields?: ExtractedField[];
+  fetched_details?: FetchedDetail[];
 }
 
 /** One page of opportunities (OpportunityPage). */
@@ -174,22 +197,62 @@ export interface NotificationsPage {
   closing_total: number;
 }
 
-/** POST /ai/analyze/{id} response. */
-export interface AiAnalysis {
-  opportunity_id: number;
-  llm_available: boolean;
-  provider: string;
-  model: string | null;
-  prompt_version: string;
-  category: string | null;
-  subcategory: string | null;
-  keywords: string[];
-  procurement_type: string | null;
-  requirements: string[];
-  date_conflicts: string[];
-  summary: string;
-  fit_hints: string[];
-  red_flags: string[];
+/** One candidate document listed by the staged fetch API. */
+export interface FetchCandidate {
+  index: number;
+  url: string;
+  label: string | null;
+  kind?: string | null;
+  reason?: string | null;
+}
+
+/** POST /opportunities/{id}/fetch/start response. */
+export interface TenderFetchStart {
+  run_id: string;
+  opportunity_id?: number;
+  cached: boolean;
+  candidates: FetchCandidate[];
+  details: FetchedDetail[];
+  documents: DocumentLink[];
+  last_fetched_at?: string | null;
+  access_status?: string | null;
+  access_reason?: string | null;
+}
+
+/** POST /opportunities/{id}/fetch/document response. */
+export interface TenderFetchDocument {
+  run_id: string;
+  candidate_index: number;
+  status: string;
+  status_label?: string;
+  status_reason?: string | null;
+  mime_type?: string | null;
+  byte_size?: number | null;
+  content_hash?: string | null;
+  page_count?: number | null;
+  extraction_method?: string | null;
+  extraction_status?: string | null;
+  warnings?: string[];
+  duplicate_of?: string | null;
+  document_id?: number | null;
+  cached?: boolean;
+  total_candidates?: number;
+  candidates?: FetchCandidate[];
+  document?: DocumentLink;
+}
+
+/** POST /opportunities/{id}/fetch/finish response. */
+export interface TenderFetchFinish {
+  run_id: string;
+  status: string;
+  cached?: boolean;
+  details: FetchedDetail[];
+  documents: DocumentLink[];
+  last_fetched_at?: string | null;
+  access_status?: string | null;
+  access_reason?: string | null;
+  analysis_status?: string | null;
+  summary?: string;
 }
 
 /** One field extracted from a tender's own page or documents. */
@@ -220,10 +283,32 @@ export interface TenderAnalysisDocument {
   embedded?: boolean | null;
 }
 
+/** Research progress reported by the temporary research session. */
+export interface TenderResearchProgress {
+  stage?: string | null;
+  status?: string | null;
+  pages_discovered?: number;
+  documents_discovered?: number;
+  documents_processed?: number;
+  tables_extracted?: number;
+  tool_calls?: number;
+  chunks_ready?: number;
+  errors?: string[];
+  warnings?: string[];
+}
+
 /** GET /opportunities/{id}/analysis/run response. */
 export interface TenderAnalysisRun {
   opportunity_id: number;
-  status: "not_started" | "pending" | "queued" | "running" | "ready" | "failed";
+  status:
+    | "not_started"
+    | "pending"
+    | "queued"
+    | "running"
+    | "ready"
+    | "failed"
+    | "expired"
+    | "cancelled";
   stage: string | null;
   error: string | null;
   summary: string | null;
@@ -235,6 +320,9 @@ export interface TenderAnalysisRun {
   source_url?: string | null;
   updated_at?: string | null;
   running?: boolean;
+  session_id?: string | null;
+  session_expires_at?: string | null;
+  research?: TenderResearchProgress | null;
 }
 
 /** POST /opportunities/{id}/chat response. */
@@ -242,6 +330,7 @@ export interface TenderChatCitation {
   document: string;
   page: number;
   source_url?: string | null;
+  document_id?: number | null;
   quote: string;
   verified: boolean;
 }
@@ -257,38 +346,3 @@ export interface TenderChatResponse {
   }[];
 }
 
-/** POST /ai/dedup response. */
-export interface AiDedupResult {
-  llm_available: boolean;
-  same_tender: boolean;
-  confidence: number;
-  reason: string;
-  canonical: {
-    title: string;
-    organization: string;
-    deadline: string;
-    source_url: string;
-  };
-  listings: {
-    opportunity_id: number;
-    source_name: string | null;
-    reference_number: string | null;
-    title: string | null;
-    organization: string | null;
-    deadline: string | null;
-    source_url: string | null;
-  }[];
-}
-
-/** POST /ai/rfp response (draft only, bidder stays responsible). */
-export interface AiRfpDraft {
-  document_title: string;
-  introduction: string;
-  eligibility: string[];
-  technical_approach: string[];
-  pricing_note: string;
-  submission_checklist: string[];
-  coverage_disclaimer: string;
-  provider: string;
-  model: string | null;
-}

@@ -176,4 +176,7 @@ def sqlite_status_predicates(
              f" AND {deadline} <= datetime(?))"],
             [now_iso, horizon],
         )
-    return [f"(deadline IS NOT NULL AND {deadline} <= datetime(?))"], [now_iso]
+    # "closed" is kept accepted for old ?status=closed links, but expired
+    # tenders are never shown, so it matches no rows instead of returning
+    # the expired records.
+    return ["0 = 1"], []
