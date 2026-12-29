@@ -24,8 +24,8 @@ archive of ~10,000 historic awards.
 
 from __future__ import annotations
 
-import html as html_module
 import json
+import html as html_module
 import logging
 import re
 from datetime import date, datetime, time
@@ -45,9 +45,7 @@ API_URL = "https://search.worldbank.org/api/v2/procnotices"
 
 OFFLINE_LISTING_GLOB = "worldbank_procnotices*.json"
 
-API_ROWS = 100
-MAX_API_PAGES = 10
-
+API_ROWS = 1000
 _KARACHI_TZ = gettz("Asia/Karachi")
 if _KARACHI_TZ is None:  # pragma: no cover - environment issue
     raise RuntimeError("Cannot resolve Asia/Karachi timezone")
@@ -55,7 +53,13 @@ if _KARACHI_TZ is None:  # pragma: no cover - environment issue
 _TAG_RE = re.compile(r"<[^>]+>")
 _SPACE_RE = re.compile(r"\s+")
 _DOC_HREF_RE = re.compile(
-    r"""href=["']([^"']+\.(?:pdf|docx?|xlsx?)(?:\?[^"']*)?)["']""", re.I
+    r"""href=["']([^"']+\.(?:pdf|docx?|xlsx?|zip|rar|txt)(?:\?[^"']*)?)["']""",
+    re.I,
+)
+_LINK_HREF_RE = re.compile(r'href=["\']([^"\']+)["\']', re.I)
+_DOC_LINK_KEYWORDS = (
+    "document", "attachment", "download", "bid", "proposal", "quotation",
+    "rfb", "rfp", "rfq", "eoi", "tor", "prequal", "addend", "amend",
 )
 
 
@@ -130,41 +134,42 @@ class WorldBankAdapter(SourceAdapter):
 
         listings: list[RawListing] = []
         today = datetime.now(_KARACHI_TZ).date()
-        no_open_pages = 0
-        k = self.adaptive_k()
-        cap = self.page_cap(MAX_API_PAGES)
-        for page in range(cap):
+        page = 0
+        total = 0
+        while True:
             params = {
                 "format": "json",
                 "rows": API_ROWS,
                 "os": page * API_ROWS,
                 "fl": "*",
                 "project_ctry_code_exact": "PK",
-                "srt": "submission_deadline_date",
-                "order": "desc",
+                "srt": "id",
+                "order": "asc",
             }
             response = self.http.get(f"{API_URL}?{urlencode(params)}")
             payload = response.json()
             batch = payload.get("procnotices") or []
             listings.extend(self._parse_payload(payload, today=today))
             total = int(payload.get("total") or 0)
-            # Deadline-descending order puts every open notice first. Stop
-            # after K consecutive pages without an open notice.
-            has_future = any(
-                isinstance(notice, dict)
-                and (deadline := _parse_deadline(notice.get("submission_deadline_date")))
-                is not None
-                and deadline.date() >= today
-                for notice in batch
-            )
-            no_open_pages = 0 if has_future else no_open_pages + 1
             if (
-                len(batch) < API_ROWS
-                or (page + 1) * API_ROWS >= total
-                or no_open_pages >= k
+                not batch
+                or len(batch) < API_ROWS
+                or (total > 0 and (page + 1) * API_ROWS >= total)
             ):
                 break
-        return listings
+            page += 1
+
+        # The API can repeat records across pages when sort keys tie (for
+        # example, notices without deadlines). Keep the first occurrence of
+        # each stable World Bank notice id so duplicates are not imported.
+        seen_ids: set[str] = set()
+        deduplicated: list[RawListing] = []
+        for listing in listings:
+            if listing.external_id in seen_ids:
+                continue
+            seen_ids.add(listing.external_id)
+            deduplicated.append(listing)
+        return deduplicated
 
     def _parse_payload(
         self, payload: dict[str, object], *, today: date | None = None
@@ -188,13 +193,34 @@ class WorldBankAdapter(SourceAdapter):
         if notice_type is not None and notice_type.lower() == "contract award":
             return None
 
+        # Pakistan only: the official filter is project_ctry_code_exact=PK,
+        # but verify the country on every returned record as well.
+        notice_status = _clean(notice.get("notice_status"))
+        if notice_status is not None and notice_status.lower() in {
+            "cancelled",
+            "draft",
+        }:
+            return None
+
+        if _clean(notice.get("project_ctry_code")) != "PK":
+            logger.warning(
+                "skipping World Bank notice with non-PK country code: %r",
+                notice.get("project_ctry_code"),
+            )
+            return None
+
         deadline = _parse_deadline(notice.get("submission_deadline_date"))
         if deadline is None:
-            return None
-        if today is None:
-            today = datetime.now(_KARACHI_TZ).date()
-        if deadline.date() < today:
-            return None
+            # Notices without a deadline are still valid opportunities when
+            # their official status is Published or Revised. Do not exclude
+            # them only because the deadline is missing.
+            if (notice_status or "").lower() not in {"published", "revised"}:
+                return None
+        else:
+            if today is None:
+                today = datetime.now(_KARACHI_TZ).date()
+            if deadline.date() < today:
+                return None
 
         notice_id = _clean(notice.get("id"))
         if notice_id is None:
@@ -211,6 +237,10 @@ class WorldBankAdapter(SourceAdapter):
             external_id=f"WB-{notice_id}",
             url=_detail_url(notice_id),
             raw_data={"notice": notice},
+            # Preserve the complete official payload so fields that are not
+            # part of the common schema (project id, budget, contacts, ...)
+            # are never lost.
+            raw_html=json.dumps(notice, ensure_ascii=False, sort_keys=True),
         )
 
     def normalize(self, raw: RawListing) -> NormalizedOpportunity:
@@ -223,6 +253,20 @@ class WorldBankAdapter(SourceAdapter):
             for href in _DOC_HREF_RE.findall(notice_text):
                 href = html_module.unescape(href)
                 if href.startswith("http"):
+                    documents.append(href)
+            # Also keep other HTTP links that are clearly document or
+            # tender-related (portals, addenda, attachments, ...). Skip
+            # the notice's own detail page and generic World Bank pages.
+            for href in _LINK_HREF_RE.findall(notice_text):
+                href = html_module.unescape(href)
+                if not href.startswith("http"):
+                    continue
+                lowered = href.lower()
+                if "procurement-detail" in lowered:
+                    continue
+                if raw.url and href.split("?", 1)[0].rstrip("/") == raw.url.split("?", 1)[0].rstrip("/"):
+                    continue
+                if any(keyword in lowered for keyword in _DOC_LINK_KEYWORDS):
                     documents.append(href)
         return NormalizedOpportunity(
             external_id=raw.external_id,

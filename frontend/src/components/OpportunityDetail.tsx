@@ -314,7 +314,14 @@ export function OpportunityDetail({ id, onBack }: OpportunityDetailProps) {
 
         <dl className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <Field label="Reference no." value={detail.reference_number} />
-          <Field label="Deadline" value={formatDateTime(detail.deadline)} />
+          <Field
+            label="Deadline"
+            value={
+              detail.deadline
+                ? formatDateTime(detail.deadline)
+                : "Deadline not specified"
+            }
+          />
           <Field label="Published" value={formatDateTime(detail.published_at)} />
           <Field label="Location" value={detail.location} />
           <Field label="Category" value={detail.category} />

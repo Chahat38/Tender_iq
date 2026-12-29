@@ -258,7 +258,9 @@ export function OpportunityTable({
                 </td>
                 <td className="px-5 py-4 text-right">
                   <div className="text-slate-300">
-                    {formatDateTime(row.deadline)}
+                    {row.deadline
+                      ? formatDateTime(row.deadline)
+                      : "Deadline not specified"}
                   </div>
                   <div className="mt-1.5 inline-flex">
                     <StatusBadge deadline={row.deadline} />

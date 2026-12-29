@@ -62,7 +62,7 @@ describe("deadlineStatus", () => {
 
   it("is muted for missing or unparseable deadlines", () => {
     expect(deadlineStatus(null, now)).toEqual({
-      label: "No deadline",
+      label: "Deadline not specified",
       tone: "muted",
     });
     expect(deadlineStatus("whenever", now).tone).toBe("muted");

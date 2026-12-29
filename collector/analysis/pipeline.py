@@ -213,6 +213,22 @@ def analyze_opportunity(
             "documents": [],
         }
 
+    # Official API metadata is evidence too. World Bank detail pages often
+    # have no tender text or documents, so keep the stored notice text in
+    # the discovery corpus for analysis and chat.
+    stored_description = str(opportunity.get("description") or "").strip()
+    if stored_description:
+        from dataclasses import replace
+
+        page_text = str(discovery.text or "").strip()
+        if stored_description not in page_text:
+            combined = (
+                page_text + "\n\n" + stored_description
+                if page_text
+                else stored_description
+            )
+            discovery = replace(discovery, text=combined)
+
     allowed = source_family(
         discovery.source_url,
         getattr(adapter, "base_url", None),

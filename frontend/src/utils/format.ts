@@ -145,7 +145,7 @@ export function deadlineStatus(
 ): DeadlineStatus {
   const diffMs = millisUntil(deadline, now);
   if (diffMs === null) {
-    return { label: "No deadline", tone: "muted" };
+    return { label: "Deadline not specified", tone: "muted" };
   }
   if (!isOpen(diffMs)) {
     return { label: "Closed", tone: "danger" };
