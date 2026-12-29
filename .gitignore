@@ -40,3 +40,4 @@ node_modules/
 # EPADS sweep artifacts
 var/epads-test-*
 var/epads-full-*
+.workbuddy-ai/
