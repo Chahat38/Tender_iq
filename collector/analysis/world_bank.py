@@ -21,7 +21,7 @@ from urllib.parse import urlencode
 from bs4 import BeautifulSoup
 from documents import sha256_hex
 
-from .chat import DEADLINE_NOT_SPECIFIED, build_chunks
+from .chat import DEADLINE_NOT_SPECIFIED, MISSING_DETAILS_LINE, build_chunks
 from .embeddings import embed_texts
 from .providers import ProviderError, embedding_settings_from_env
 
@@ -317,6 +317,7 @@ def build_notice_sections(normalized: dict[str, Any]) -> list[dict[str, str]]:
             *_section_lines(
                 "Official source URL", normalized.get("official_source_url")
             ),
+            f"Unstated details: {MISSING_DETAILS_LINE}",
         ],
     )
     add(
