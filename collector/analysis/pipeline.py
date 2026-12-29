@@ -216,10 +216,10 @@ def analyze_opportunity(
     # Official API metadata is evidence too. World Bank detail pages often
     # have no tender text or documents, so keep the stored notice text in
     # the discovery corpus for analysis and chat.
+    from dataclasses import replace
+
     stored_description = str(opportunity.get("description") or "").strip()
     if stored_description:
-        from dataclasses import replace
-
         page_text = str(discovery.text or "").strip()
         if stored_description not in page_text:
             combined = (
@@ -228,6 +228,71 @@ def analyze_opportunity(
                 else stored_description
             )
             discovery = replace(discovery, text=combined)
+
+    # World Bank notices are structured API/web evidence, often without
+    # PDFs. Index normalized notice sections as first-class chunks and add
+    # the same text to the discovery corpus so analysis sees it too.
+    from .world_bank import (
+        build_notice_sections,
+        index_world_bank_notice,
+        is_world_bank_opportunity,
+        normalize_world_bank_notice,
+    )
+
+    if is_world_bank_opportunity(opportunity):
+        existing_doc_urls = [
+            str(row.get("url"))
+            for row in storage.get_documents(opportunity_id)
+            if row.get("url")
+        ]
+        wb_result = index_world_bank_notice(
+            storage,
+            opportunity,
+            client=client,
+            transport=transport,
+            fetch_web="auto",
+            existing_document_urls=existing_doc_urls,
+        )
+        normalized = normalize_world_bank_notice(opportunity)
+        wb_text = "\n\n".join(
+            section["text"] for section in build_notice_sections(normalized)
+        ).strip()
+        if wb_text:
+            page_text = str(discovery.text or "").strip()
+            if wb_text not in page_text:
+                combined = (
+                    page_text + "\n\n" + wb_text if page_text else wb_text
+                )
+                discovery = replace(discovery, text=combined)
+        if session is not None and wb_result.get("chunks"):
+            for row in storage.get_tender_document_chunks(opportunity_id):
+                if row.get("source_type") not in (
+                    "world_bank_api",
+                    "world_bank_web",
+                ):
+                    continue
+                embedding = row.get("embedding")
+                if isinstance(embedding, str):
+                    try:
+                        embedding = json.loads(embedding)
+                    except ValueError:
+                        embedding = None
+                session.chunks.append(
+                    SessionChunk(
+                        document=str(row.get("document_name") or ""),
+                        page=int(row.get("page") or 1),
+                        text=str(row.get("text") or ""),
+                        source_url=row.get("source_url"),
+                        embedding=embedding
+                        if isinstance(embedding, list)
+                        else None,
+                        section=row.get("section"),
+                        source_type=row.get("source_type"),
+                        field_name=row.get("field_name"),
+                        notice_reference=row.get("notice_reference"),
+                        official_source_url=row.get("official_source_url"),
+                    )
+                )
 
     allowed = source_family(
         discovery.source_url,
@@ -470,7 +535,13 @@ def analyze_opportunity(
         source_url = page_source_urls.get(
             source_name, discovery.final_url or discovery.source_url
         )
-        if not any(chunk.document == source_name for chunk in session.chunks):
+        has_notice_chunks = any(
+            chunk.source_type in ("world_bank_api", "world_bank_web")
+            for chunk in session.chunks
+        )
+        if not has_notice_chunks and not any(
+            chunk.document == source_name for chunk in session.chunks
+        ):
             session.chunks.extend(
                 SessionChunk(
                     document=source_name,
@@ -737,6 +808,11 @@ def tender_chat(
                 text=chunk.text,
                 source_url=chunk.source_url,
                 embedding=chunk.embedding,
+                source_type=chunk.source_type,
+                field_name=chunk.field_name,
+                notice_reference=chunk.notice_reference,
+                official_source_url=chunk.official_source_url,
+                section=chunk.section,
             )
             for chunk in session.chunks
         ]
@@ -774,9 +850,17 @@ def tender_chat(
                         text=str(row.get("text") or ""),
                         source_url=row.get("source_url"),
                         embedding=embedding if isinstance(embedding, list) else None,
+                        source_type=row.get("source_type"),
+                        field_name=row.get("field_name"),
+                        notice_reference=row.get("notice_reference"),
+                        official_source_url=row.get("official_source_url"),
+                        section=row.get("section"),
                     )
                 )
-        if stored_chunks and page_text:
+        if stored_chunks and page_text and not any(
+            chunk.source_type in ("world_bank_api", "world_bank_web")
+            for chunk in stored_chunks
+        ):
             stored_chunks.extend(build_chunks([("Tender page", 1, page_text)]))
 
     prior_history = storage.list_tender_chat_messages(

@@ -82,6 +82,10 @@ class SessionChunk:
     source_url: str | None = None
     embedding: list[float] | None = None
     section: str | None = None
+    source_type: str | None = None
+    field_name: str | None = None
+    notice_reference: str | None = None
+    official_source_url: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SessionChunk:
@@ -95,6 +99,10 @@ class SessionChunk:
             if isinstance(embedding, list)
             else None,
             section=data.get("section"),
+            source_type=data.get("source_type"),
+            field_name=data.get("field_name"),
+            notice_reference=data.get("notice_reference"),
+            official_source_url=data.get("official_source_url"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -105,6 +113,10 @@ class SessionChunk:
             "source_url": self.source_url,
             "embedding": self.embedding,
             "section": self.section,
+            "source_type": self.source_type,
+            "field_name": self.field_name,
+            "notice_reference": self.notice_reference,
+            "official_source_url": self.official_source_url,
         }
 
 

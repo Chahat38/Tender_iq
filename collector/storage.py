@@ -194,7 +194,7 @@ CREATE INDEX IF NOT EXISTS idx_tender_chat_opportunity
 CREATE TABLE IF NOT EXISTS tender_document_chunks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     opportunity_id INTEGER NOT NULL REFERENCES opportunities(id) ON DELETE CASCADE,
-    document_id INTEGER NOT NULL REFERENCES opportunity_documents(id) ON DELETE CASCADE,
+    document_id INTEGER REFERENCES opportunity_documents(id) ON DELETE CASCADE,
     chunk_index INTEGER NOT NULL,
     document_name TEXT NOT NULL,
     page INTEGER NOT NULL,
@@ -205,6 +205,10 @@ CREATE TABLE IF NOT EXISTS tender_document_chunks (
     embedding_model TEXT,
     embedding TEXT,
     created_at TEXT NOT NULL,
+    source_type TEXT,
+    official_source_url TEXT,
+    field_name TEXT,
+    notice_reference TEXT,
     UNIQUE (document_id, chunk_index)
 );
 
@@ -568,6 +572,10 @@ _COLUMN_MIGRATIONS: dict[str, dict[str, str]] = {
     },
     "tender_document_chunks": {
         "section": "TEXT",
+        "source_type": "TEXT",
+        "official_source_url": "TEXT",
+        "field_name": "TEXT",
+        "notice_reference": "TEXT",
     },
     "opportunity_updates": {
         "is_corrigendum": "INTEGER NOT NULL DEFAULT 0",
@@ -662,6 +670,16 @@ class Storage:
                     self.conn.execute(
                         f"ALTER TABLE {table} ADD COLUMN {name} {declaration}"
                     )
+        # Older databases made document_id NOT NULL. Web/API notice chunks
+        # have no attachment row, so rebuild the table once with a nullable
+        # document_id and keep every existing row and index.
+        self._ensure_nullable_chunk_document_id()
+        self.conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_tender_chunks_notice "
+            "ON tender_document_chunks "
+            "(opportunity_id, source_type, chunk_index) "
+            "WHERE source_type IS NOT NULL"
+        )
         # Created here, after the lifecycle columns are added to older
         # databases, so the index never references a missing column.
         self.conn.execute(
@@ -677,6 +695,69 @@ class Storage:
             "CREATE INDEX IF NOT EXISTS idx_tender_chat_user "
             "ON tender_chat_messages (opportunity_id, user_id, id)"
         )
+
+    def _ensure_nullable_chunk_document_id(self) -> None:
+        """Rebuild an old chunks table whose document_id is NOT NULL."""
+        rows = list(self.conn.execute("PRAGMA table_info(tender_document_chunks)"))
+        doc_col = next((row for row in rows if row["name"] == "document_id"), None)
+        if doc_col is None or not int(doc_col["notnull"] or 0):
+            return
+        columns = [
+            "id",
+            "opportunity_id",
+            "document_id",
+            "chunk_index",
+            "document_name",
+            "page",
+            "section",
+            "source_url",
+            "text",
+            "content_hash",
+            "embedding_model",
+            "embedding",
+            "created_at",
+            "source_type",
+            "official_source_url",
+            "field_name",
+            "notice_reference",
+        ]
+        existing = {row["name"] for row in rows}
+        readable = [name for name in columns if name in existing]
+        self.conn.commit()
+        self.conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            self.conn.execute(
+                "CREATE TABLE tender_document_chunks_new ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "opportunity_id INTEGER NOT NULL REFERENCES opportunities(id) "
+                "ON DELETE CASCADE, "
+                "document_id INTEGER REFERENCES opportunity_documents(id) "
+                "ON DELETE CASCADE, "
+                "chunk_index INTEGER NOT NULL, "
+                "document_name TEXT NOT NULL, page INTEGER NOT NULL, "
+                "section TEXT, source_url TEXT NOT NULL, text TEXT NOT NULL, "
+                "content_hash TEXT NOT NULL, embedding_model TEXT, "
+                "embedding TEXT, created_at TEXT NOT NULL, source_type TEXT, "
+                "official_source_url TEXT, field_name TEXT, "
+                "notice_reference TEXT, UNIQUE (document_id, chunk_index))"
+            )
+            names = ", ".join(readable)
+            self.conn.execute(
+                f"INSERT INTO tender_document_chunks_new ({names}) "
+                f"SELECT {names} FROM tender_document_chunks"
+            )
+            self.conn.execute("DROP TABLE tender_document_chunks")
+            self.conn.execute(
+                "ALTER TABLE tender_document_chunks_new "
+                "RENAME TO tender_document_chunks"
+            )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tender_chunks_opportunity "
+                "ON tender_document_chunks (opportunity_id, id)"
+            )
+            self.conn.commit()
+        finally:
+            self.conn.execute("PRAGMA foreign_keys = ON")
 
     def close(self) -> None:
         """Close the database connection."""
@@ -1813,6 +1894,73 @@ class Storage:
             )
         self.conn.commit()
 
+    @_serialized_write
+    def replace_tender_notice_chunks(
+        self,
+        opportunity_id: int,
+        *,
+        chunks: list[dict[str, Any]],
+        embedding_model: str | None = None,
+        created_at: str | None = None,
+    ) -> int:
+        """Replace all web/API notice chunks for one tender (idempotent).
+
+        Notice chunks have no attachment row (``document_id`` is NULL) and
+        carry source metadata so a citation can point at the official
+        World Bank notice.
+        """
+        now = created_at or utc_now_iso()
+        self.conn.execute(
+            "DELETE FROM tender_document_chunks "
+            "WHERE opportunity_id = ? AND source_type IS NOT NULL",
+            (opportunity_id,),
+        )
+        for chunk in chunks:
+            embedding = chunk.get("embedding")
+            self.conn.execute(
+                "INSERT INTO tender_document_chunks "
+                "(opportunity_id, document_id, chunk_index, document_name, "
+                "page, section, source_url, text, content_hash, embedding_model, "
+                "embedding, created_at, source_type, official_source_url, "
+                "field_name, notice_reference) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    opportunity_id,
+                    None,
+                    int(chunk["chunk_index"]),
+                    str(chunk.get("document_name") or "World Bank notice"),
+                    int(chunk.get("page") or 1),
+                    chunk.get("section") or chunk.get("field_name"),
+                    str(chunk.get("source_url") or ""),
+                    str(chunk["text"]),
+                    str(chunk["content_hash"]),
+                    chunk.get("embedding_model") or embedding_model,
+                    json.dumps(embedding) if embedding is not None else None,
+                    now,
+                    chunk.get("source_type"),
+                    chunk.get("official_source_url") or chunk.get("source_url"),
+                    chunk.get("field_name"),
+                    chunk.get("notice_reference"),
+                ),
+            )
+        self.conn.commit()
+        return len(chunks)
+
+    @_serialized_write
+    def set_tender_chunk_embedding(
+        self,
+        chunk_id: int,
+        embedding: list[float],
+        embedding_model: str | None,
+    ) -> None:
+        """Attach an embedding to one stored chunk (idempotent backfill)."""
+        self.conn.execute(
+            "UPDATE tender_document_chunks SET embedding = ?, "
+            "embedding_model = ? WHERE id = ?",
+            (json.dumps(embedding), embedding_model, int(chunk_id)),
+        )
+        self.conn.commit()
+
     def get_tender_document_chunks(
         self, opportunity_id: int
     ) -> list[dict[str, Any]]:
@@ -1820,9 +1968,11 @@ class Storage:
         rows = self.conn.execute(
             "SELECT id, opportunity_id, document_id, chunk_index, "
             "document_name, page, section, source_url, text, content_hash, "
-            "embedding_model, embedding, created_at "
+            "embedding_model, embedding, created_at, source_type, "
+            "official_source_url, field_name, notice_reference "
             "FROM tender_document_chunks WHERE opportunity_id = ? "
-            "ORDER BY document_id, chunk_index",
+            "ORDER BY CASE WHEN document_id IS NULL THEN 1 ELSE 0 END, "
+            "document_id, chunk_index",
             (opportunity_id,),
         ).fetchall()
         chunks: list[dict[str, Any]] = []

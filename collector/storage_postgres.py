@@ -1425,6 +1425,73 @@ class PostgresStorage:
                 )
         self.conn.commit()
 
+    def replace_tender_notice_chunks(
+        self,
+        opportunity_id: int,
+        *,
+        chunks: list[dict[str, Any]],
+        embedding_model: str | None = None,
+        created_at: str | None = None,
+    ) -> int:
+        """Replace all web/API notice chunks for one tender (Postgres)."""
+        now = created_at or utc_now_iso()
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM tender_document_chunks "
+                "WHERE opportunity_id = %s AND source_type IS NOT NULL",
+                (opportunity_id,),
+            )
+            for chunk in chunks:
+                embedding = chunk.get("embedding")
+                cur.execute(
+                    "INSERT INTO tender_document_chunks "
+                    "(opportunity_id, document_id, chunk_index, "
+                    "document_name, page, section, source_url, text, "
+                    "content_hash, embedding_model, embedding, created_at, "
+                    "source_type, official_source_url, field_name, "
+                    "notice_reference) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                    "%s, %s, %s, %s, %s)",
+                    (
+                        opportunity_id,
+                        None,
+                        int(chunk["chunk_index"]),
+                        str(chunk.get("document_name") or "World Bank notice"),
+                        int(chunk.get("page") or 1),
+                        chunk.get("section") or chunk.get("field_name"),
+                        str(chunk.get("source_url") or ""),
+                        str(chunk["text"]),
+                        str(chunk["content_hash"]),
+                        chunk.get("embedding_model") or embedding_model,
+                        json.dumps(embedding)
+                        if embedding is not None
+                        else None,
+                        now,
+                        chunk.get("source_type"),
+                        chunk.get("official_source_url")
+                        or chunk.get("source_url"),
+                        chunk.get("field_name"),
+                        chunk.get("notice_reference"),
+                    ),
+                )
+        self.conn.commit()
+        return len(chunks)
+
+    def set_tender_chunk_embedding(
+        self,
+        chunk_id: int,
+        embedding: list[float],
+        embedding_model: str | None,
+    ) -> None:
+        """Attach an embedding to one stored chunk (idempotent backfill)."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "UPDATE tender_document_chunks SET embedding = %s, "
+                "embedding_model = %s WHERE id = %s",
+                (json.dumps(embedding), embedding_model, int(chunk_id)),
+            )
+        self.conn.commit()
+
     def get_tender_document_chunks(
         self, opportunity_id: int
     ) -> list[dict[str, Any]]:
@@ -1433,9 +1500,10 @@ class PostgresStorage:
             cur.execute(
                 "SELECT id, opportunity_id, document_id, chunk_index, "
                 "document_name, page, section, source_url, text, content_hash, "
-                "embedding_model, embedding, created_at "
+                "embedding_model, embedding, created_at, source_type, "
+                "official_source_url, field_name, notice_reference "
                 "FROM tender_document_chunks WHERE opportunity_id = %s "
-                "ORDER BY document_id, chunk_index",
+                "ORDER BY (document_id IS NULL), document_id, chunk_index",
                 (opportunity_id,),
             )
             rows = cur.fetchall()
